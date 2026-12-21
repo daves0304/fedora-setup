@@ -1,0 +1,6 @@
+---
+- name: Install workstation packages
+  become: true
+  ansible.builtin.dnf:
+    name: [openssh-server, firewalld, orca, speech-dispatcher, git, vim, ptyxis]
+    state: present

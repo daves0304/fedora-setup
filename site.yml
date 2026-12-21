@@ -1,0 +1,13 @@
+---
+- name: Configure accessible Fedora workstation
+  hosts: workstation
+  gather_facts: true
+  roles:
+    - role: base
+      tags: [base]
+    - role: security
+      tags: [security]
+    - role: desktop
+      tags: [desktop, accessibility]
+    - role: accessibility
+      tags: [accessibility]

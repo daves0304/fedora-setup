@@ -1,0 +1,36 @@
+---
+- name: Configure firewall and SSH
+  become: true
+  block:
+    - name: Start firewall
+      ansible.builtin.systemd:
+        name: firewalld
+        enabled: true
+        state: started
+    - name: Inspect active zones
+      ansible.builtin.command: firewall-cmd --get-active-zones
+      register: active_zones
+      changed_when: false
+      check_mode: false
+    - name: Verify selected zone
+      ansible.builtin.assert:
+        that: firewall_zone in active_zones.stdout_lines
+        fail_msg: Set firewall_zone to the active network zone before continuing.
+    - name: Ensure trusted SSH rule exists in permanent and runtime configuration
+      ansible.builtin.include_tasks: rule.yml
+      loop: [permanent, runtime]
+      loop_control:
+        loop_var: firewall_scope
+    - name: Remove broad SSH service in permanent and runtime configuration
+      ansible.builtin.include_tasks: remove.yml
+      loop: [permanent, runtime]
+      loop_control:
+        loop_var: firewall_scope
+    - name: Enable SSH server
+      ansible.builtin.systemd:
+        name: sshd
+        enabled: true
+        state: started
+  vars:
+    ssh_rule: 'rule family="ipv4" source address="{{ trusted_subnet }}" service name="ssh" accept'
+    firewall_args: "{{ ['firewall-cmd', '--zone=' + firewall_zone] + (['--permanent'] if firewall_scope == 'permanent' else []) }}"

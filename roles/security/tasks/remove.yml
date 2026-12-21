@@ -1,0 +1,12 @@
+---
+- name: Query remove ({{ firewall_scope }})
+  ansible.builtin.command:
+    argv: "{{ firewall_args + ['--query-service=' + 'ssh'] }}"
+  register: firewall_query
+  changed_when: false
+  failed_when: firewall_query.rc not in [0, 1]
+  check_mode: false
+- name: Apply remove ({{ firewall_scope }})
+  ansible.builtin.command:
+    argv: "{{ firewall_args + ['--remove-service=' + 'ssh'] }}"
+  when: firewall_query.rc == 0
