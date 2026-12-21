@@ -14,7 +14,12 @@
       check_mode: false
     - name: Verify selected zone
       ansible.builtin.assert:
-        that: firewall_zone in active_zones.stdout_lines
+        that: >-
+          firewall_zone in
+          (active_zones.stdout_lines
+          | reject('match', '^\\s')
+          | map('regex_replace', '\\s+.*$', '')
+          | list)
         fail_msg: Set firewall_zone to the active network zone before continuing.
     - name: Ensure trusted SSH rule exists in permanent and runtime configuration
       ansible.builtin.include_tasks: rule.yml
