@@ -8,6 +8,10 @@
 - Documentation baseline 0de47ed was synchronised successfully on the Fedora laptop. Subsequent recovery documentation commits extend that baseline; retrieve current HEAD from Git rather than treating this record as a live commit pointer.
 - GitHub collaboration and fast-forward synchronisation have been demonstrated. Both project repositories have selected-repository connector authorisation; write access has been demonstrated on fedora-setup only.
 
+## Accepted engineering capability
+
+Stateless session recovery was tested in a fresh ChatGPT conversation at setup baseline 51dcf1c and explicitly accepted by Dave on 22 December 2026. See TESTING.md. The accepted software release remains v0.3.1.
+
 ## Next action
 
 Design and implement the power role, reproducing the manually investigated systemd-logind, GDM and GNOME user-session AC policy. Inspect existing role patterns and configuration before implementation. Avoid hardcoded session identities. Preserve appropriate battery suspend behaviour and verify it separately.
