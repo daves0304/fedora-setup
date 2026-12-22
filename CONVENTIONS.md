@@ -9,6 +9,12 @@
 - Discuss proposed deviations and unrelated improvements before implementing them. Stop at the agreed scope boundary.
 - Do not introduce autonomous or scheduled work without explicit agreement.
 
+## Delegation and knowledge capture
+
+- ChatGPT may organise technical information, maintain documentation and make minor implementation and editorial decisions within agreed scope.
+- Dave retains project direction, material design decisions and acceptance.
+- Capture requirements, rationale, observations and evidence now; formal traceability and restructuring are deferred.
+
 ## Repository and testing
 
 - GitHub is the authoritative repository. Establish the current commit baseline before making changes.
