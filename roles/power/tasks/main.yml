@@ -1,0 +1,100 @@
+---
+- name: Inspect user session bus
+  ansible.builtin.stat:
+    path: "/run/user/{{ ansible_facts['user_uid'] }}/bus"
+  register: power_bus
+
+- name: Validate user and power policy
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['user_uid'] | int != 0
+      - power_bus.stat.exists
+      - power_ac_idle_action in ['nothing', 'suspend']
+      - power_lid_battery_action in ['ignore', 'suspend']
+      - power_lid_ac_action in ['ignore', 'suspend']
+      - power_lid_docked_action in ['ignore', 'suspend']
+
+- name: Configure user AC idle policy
+  environment:
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+  block:
+    - name: Read AC idle action
+      ansible.builtin.command:
+        argv: [gsettings, get, org.gnome.settings-daemon.plugins.power, sleep-inactive-ac-type]
+      register: power_idle
+      changed_when: false
+      check_mode: false
+
+    - name: Predict user AC idle change
+      ansible.builtin.debug:
+        msg: "AC idle action would become {{ power_ac_idle_action }}"
+      changed_when: true
+      when:
+        - ansible_check_mode
+        - power_idle.stdout != ("'" ~ power_ac_idle_action ~ "'")
+
+    - name: Apply user AC idle action
+      ansible.builtin.command:
+        argv: [gsettings, set, org.gnome.settings-daemon.plugins.power, sleep-inactive-ac-type, "{{ power_ac_idle_action }}"]
+      when:
+        - not ansible_check_mode
+        - power_idle.stdout != ("'" ~ power_ac_idle_action ~ "'")
+
+- name: Configure system power policy
+  become: true
+  block:
+    - name: Inspect policy directories
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/systemd/logind.conf.d
+        - /etc/dconf/db/gdm.d
+      register: power_dirs
+
+    - name: Create policy directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - /etc/systemd/logind.conf.d
+        - /etc/dconf/db/gdm.d
+
+    - name: Write logind lid policy
+      ansible.builtin.copy:
+        dest: /etc/systemd/logind.conf.d/90-fedora-power.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Login]
+          HandleLidSwitch={{ power_lid_battery_action }}
+          HandleLidSwitchExternalPower={{ power_lid_ac_action }}
+          HandleLidSwitchDocked={{ power_lid_docked_action }}
+      when: not ansible_check_mode or power_dirs.results[0].stat.exists
+
+    - name: Write GDM AC idle policy
+      ansible.builtin.copy:
+        dest: /etc/dconf/db/gdm.d/90-fedora-power
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [org/gnome/settings-daemon/plugins/power]
+          sleep-inactive-ac-type='{{ power_ac_idle_action }}'
+      register: power_gdm_policy
+      when: not ansible_check_mode or power_dirs.results[1].stat.exists
+
+    - name: Inspect compiled GDM database
+      ansible.builtin.stat:
+        path: /etc/dconf/db/gdm
+      register: power_gdm_db
+
+    - name: Compile GDM database
+      ansible.builtin.command: dconf update
+      when:
+        - not ansible_check_mode
+        - power_gdm_policy.changed or not power_gdm_db.stat.exists
