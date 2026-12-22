@@ -41,3 +41,9 @@ Commit d92c9d5 introduced CONVENTIONS.md on main. GitHub read-back matched the i
 ## Future evidence
 
 Record the baseline, configuration, test conditions, procedure, expected result, observed result and outstanding limitations. Dave determines acceptance. Preserve evidence before introducing formal traceability.
+
+## Stateless session recovery — 22 December 2026
+
+Baseline: fedora-setup 51dcf1c; fedora-bootstrap cd9ee05. Dave opened a fresh ChatGPT session using the README recovery prompt and supplied its recovery report for review. The report correctly identified both repository baselines, engineering responsibilities, architecture, accepted v0.3.1 release, v0.4 objective, historical manual AC evidence, outstanding tests and the next power-role task. It reported no changes or tests during recovery. A subsequent Fedora git pull --ff-only reported already up to date, and the setup HEAD was independently checked before recording this result. The bootstrap repository's unchanged state was reported by the fresh session, not independently rechecked during this assessment. Full recovery transcript is not archived in this repository.
+
+Result: passed. Dave explicitly accepted the stateless recovery capability on 22 December 2026. This acceptance concerns the engineering workflow, not a new software release.
