@@ -17,6 +17,14 @@ Full run: `ansible-playbook -i inventory/hosts.yml site.yml -K`.
 
 Firewall rules manage only the selected zone's SSH service and trusted rich rule; other ports, policies, zones and existing rich rules are not audited or removed. No firewall reload is needed. Desktop assumes Ptyxis and an active user D-Bus session. The desktop role sets the system monospace font, not an overriding terminal profile font. Piper is deferred. Check mode skips native command writes and does not fully predict their changes; fresh systems may need packages and services installed first. Existing configuration has been exercised on Fedora; see TESTING.md for reported evidence.
 
+## Power management
+
+Run as the logged-in GNOME user:
+
+    ansible-playbook -i inventory/hosts.yml site.yml --tags power -K
+
+The role manages AC idle suspend and lid policy. Display settings and battery idle settings are unchanged. Reboot explicitly when ready to verify system policy. Check mode predicts user setting drift and file changes, except dependent files in missing policy directories. No services are restarted automatically.
+
 ## Bootstrap
 
 Use the separate [fedora-bootstrap repository](https://github.com/daves0304/fedora-bootstrap) to prepare prerequisites and clone this repository. Bootstrap does not apply roles or automatically pull updates. Obtain scripts from a trusted source and configure GitHub authentication as needed.
