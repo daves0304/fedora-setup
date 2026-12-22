@@ -1,0 +1,26 @@
+# Engineering conventions
+
+## Working together
+
+- Use consistent, unambiguous terminology. Avoid term overloading; clarify ambiguous terms before proceeding.
+- Dave determines requirements, priorities and acceptance criteria.
+- ChatGPT implements agreed code and documentation changes and performs commits.
+- Discuss objectives, scope and acceptance criteria before implementation. Ask about material decisions rather than assume approval.
+- Discuss proposed deviations and unrelated improvements before implementing them. Stop at the agreed scope boundary.
+- Do not introduce autonomous or scheduled work without explicit agreement.
+
+## Repository and testing
+
+- GitHub is the authoritative repository. Establish the current commit baseline before making changes.
+- Work directly in `main` for now. Revisit branching if the development model changes.
+- Make small, coherent commits with meaningful messages.
+- Dave performs physical acceptance testing on Fedora and determines acceptance.
+- Tags identify accepted releases.
+
+## Terminology
+
+- **Committed:** changes recorded in Git.
+- **Tested:** changes have supporting test evidence.
+- **Accepted:** Dave has agreed that changes satisfy the requirements.
+
+A commit does not imply testing or acceptance.
