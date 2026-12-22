@@ -13,6 +13,7 @@ Local Ansible roles for base, security, desktop and accessibility. Existing SSH 
 - Verify logged-in and greeter power behaviour, including battery operation.
 - Address deprecated fact injection, explicit interpreter selection, check-mode behaviour and loop readability.
 - Review remaining firewall exposure and bootstrap documentation inconsistencies.
+- Define and implement an update management policy: Fedora packages and security updates, installation cadence, reboot control, failure reporting, GNOME Software notifications and applicable Flatpak updates. Agree policy before implementation; preserve accessible notification of actionable failures.
 
 ## v0.4.1 — configuration management identity
 
