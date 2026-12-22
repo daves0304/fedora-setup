@@ -9,5 +9,7 @@
       tags: [security]
     - role: desktop
       tags: [desktop, accessibility]
+    - role: power
+      tags: [power]
     - role: accessibility
       tags: [accessibility]
