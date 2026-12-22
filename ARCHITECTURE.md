@@ -35,7 +35,7 @@ SSH is restricted to the configured trusted IPv4 subnet in the selected active f
 
 The intended AC policy is continued availability when idle or with the laptop lid closed, including before physical login. Battery operation should retain appropriate suspend behaviour; verify separately.
 
-GNOME user-session settings, GDM greeter settings and systemd-logind lid policy are separate configuration layers. Manual experiments support the AC design (see TESTING.md). A dedicated power role is planned, not yet implemented. Discover session identity and environment dynamically rather than hardcoding greeter UIDs.
+GNOME user-session settings, GDM greeter settings and systemd-logind lid policy are separate configuration layers. Manual experiments support the AC design (see TESTING.md). A dedicated power role is implemented, awaiting runtime verification. It leaves display blanking, brightness, locking and battery idle settings unchanged. No automatic logind or GDM restart is performed; verify system policy after explicit reboot. Discover session identity and environment dynamically rather than hardcoding greeter UIDs.
 
 ## Hardware and provisioning
 
