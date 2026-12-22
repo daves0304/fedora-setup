@@ -14,11 +14,11 @@ Stateless session recovery was tested in a fresh ChatGPT conversation at setup b
 
 ## Next action
 
-Design and implement the power role, reproducing the manually investigated systemd-logind, GDM and GNOME user-session AC policy. Inspect existing role patterns and configuration before implementation. Avoid hardcoded session identities. Preserve appropriate battery suspend behaviour and verify it separately.
+Power role committed at 1986794. Next perform Fedora syntax check, check mode, application, convergence and reboot verification. No runtime validation or acceptance yet.
 
 ## Outstanding work
 
-- Power role not yet implemented; manual AC observations are recorded in TESTING.md.
+- Power role implemented but not yet tested; manual AC observations are recorded in TESTING.md.
 - Logged-in GNOME AC idle/lid tests and battery tests remain outstanding.
 - Review deprecated fact injection, interpreter selection, check mode, loop readability, remaining firewall exposure and bootstrap inconsistencies.
 - Accessibility and hardware objectives remain in ROADMAP.md.
