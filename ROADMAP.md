@@ -14,6 +14,15 @@ Local Ansible roles for base, security, desktop and accessibility. Existing SSH 
 - Address deprecated fact injection, explicit interpreter selection, check-mode behaviour and loop readability.
 - Review remaining firewall exposure and bootstrap documentation inconsistencies.
 
+## v0.4.1 — configuration management identity
+
+- Bootstrap establishes a minimal local ansible account, SSH public-key access and passwordless sudo; playbooks own its ongoing configuration.
+- Separate the bootstrap operator, Ansible execution identity and workstation user.
+- Adapt existing roles to resolve the target user's identity and session independently of the executing account. Investigate configuration before graphical login.
+- Preserve administrative access during account management and verify bootstrap, passwordless execution and full regression before acceptance.
+- Allow for future centralised identity (potentially LDAP). Avoid fixed UIDs, GIDs and home paths; resolve identities through operating-system name services. Keep the local administrative account independent of network identity availability.
+- LDAP implementation and selection of identity infrastructure are deferred.
+
 ## v0.5 — accessibility
 
 Orca laptop keyboard layout, natural Piper speech, speech rate and volume, Ptyxis profile font, magnification, contrast and accessible login.
