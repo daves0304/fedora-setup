@@ -30,3 +30,7 @@
 - **Accepted:** Dave has agreed that changes satisfy the requirements.
 
 A commit does not imply testing or acceptance.
+
+## Stateless session recovery
+
+The project shall not depend on the conversational memory of any AI assistant. Maintain sufficient engineering knowledge and project state in the authoritative repository to enable a new engineering session to resume without previous conversations. AGENTS.md provides the entry point; STATUS.md records meaningful engineering checkpoints. Initial recovery is read-only until a shared understanding is established.
