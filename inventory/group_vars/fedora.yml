@@ -16,3 +16,5 @@ fedora_repository_fingerprints:
   fedora: "{{ fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]) }}"
   updates: "{{ fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]) }}"
   fedora-cisco-openh264: "{{ fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]) }}"
+
+fedora_target_release: 45
