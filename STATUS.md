@@ -33,3 +33,5 @@ No known blocker to continuing lifecycle design; offline update execution requir
 
 
 23 December checkpoint: initialisation completion and post-update site regression passed at f3506ed. Positive path complete on development laptop; fresh install and negative paths outstanding. Reporting corrections pending retest. Investigate OpenPGP warning before enabling scheduled updates. No release acceptance or tag yet.
+
+Package trust discovery: standalone package-trust.yml targets fedora; read-only effective DNF settings and RPM key identities, signature configuration assertions. Committed, pending laptop tests. Fedora 45 installed key matches packaged key locally; independent fingerprint approval and offline signature warning investigation outstanding. Third-party repositories intentionally selected at installation; approval policy pending. Fresh credentials for clean installs; persistent encrypted identity storage deferred to network provisioning.
