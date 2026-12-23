@@ -14,11 +14,13 @@ Local Ansible roles for base, security, desktop and accessibility. Existing SSH 
 - Address deprecated fact injection, explicit interpreter selection, check-mode behaviour and loop readability.
 - Review remaining firewall exposure and bootstrap documentation inconsistencies.
 - Implement state-driven initial update completion preserving Fedora ISO defaults; shared lifecycle reboot requests, safe checkpoints and local/remote orchestration policy (see ARCHITECTURE.md).
+- Investigate skipped OpenPGP checks reported by native offline patching before enabling scheduled updates.
 - Define and implement an update management policy: Fedora packages and security updates, installation cadence, reboot control, failure reporting, GNOME Software notifications and applicable Flatpak updates. Agree policy before implementation; preserve accessible notification of actionable failures.
 
 ## v0.4.1 — configuration management identity
 
 - Bootstrap establishes a minimal local ansible account, SSH public-key access and passwordless sudo; playbooks own its ongoing configuration.
+- Configure sudo privileges per account; passwordless access explicitly selectable for individual administrators, ordinary users unprivileged by default.
 - Separate the bootstrap operator, Ansible execution identity and workstation user.
 - Adapt existing roles to resolve the target user's identity and session independently of the executing account. Investigate configuration before graphical login.
 - Preserve administrative access during account management and verify bootstrap, passwordless execution and full regression before acceptance.
