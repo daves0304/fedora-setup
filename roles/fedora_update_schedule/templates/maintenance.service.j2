@@ -1,0 +1,6 @@
+[Unit]
+Description=Fedora setup {{ item.name }} maintenance (execution blocked)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock --nonblock /run/lock/fedora-setup-maintenance.lock /usr/bin/false
