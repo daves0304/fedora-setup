@@ -278,7 +278,21 @@
                     raise ValueError("Effective key source mismatch")
                 if "pkg_gpgcheck = 1" not in lines:
                     raise ValueError("Effective signature policy mismatch")
-            print(json.dumps(sorted(paths)))
+            # Refuse metadata key imports and any package transaction.
+            # The assume-no preview may return 1 when a transaction is declined.
+            result = subprocess.run(
+                args + ["--assumeno", "--setopt=skip_if_unavailable=False", "upgrade"],
+                capture_output=True, text=True, timeout=600,
+                env={**__import__("os").environ, "LC_ALL": "C"})
+            output = result.stdout + "\n" + result.stderr
+            if result.returncode == 0 and "Nothing to do" in output:
+                status = "No updates available"
+            elif result.returncode == 1 and "Transaction Summary" in output and "Operation aborted" in output:
+                status = "Transaction resolved and declined"
+            else:
+                status = "Preview not verified (DNF exit " + str(result.returncode) + ")"
+            print(json.dumps({"repositories": sorted(paths), "preview": status,
+                              "verified": status in ("No updates available", "Transaction resolved and declined")}))
     stdin: "{{ trust_verified_key_snapshots | to_json }}"
   register: trust_bound_keys
   no_log: true
@@ -289,12 +303,23 @@
   ansible.builtin.assert:
     quiet: true
     that:
-      - (trust_bound_keys.stdout | from_json) == (fedora_verified_repository_candidates | sort)
+      - (trust_bound_keys.stdout | from_json).repositories == (fedora_verified_repository_candidates | sort)
     fail_msg: Verified key binding coverage mismatch.
 
 - name: Report verified key source binding
   ansible.builtin.debug:
-    msg: "PASS: DNF key sources bound to validated snapshots for {{ trust_bound_keys.stdout | from_json | join(', ') }}; temporary files removed."
+    msg: "PASS: DNF key sources bound to validated snapshots for {{ (trust_bound_keys.stdout | from_json).repositories | join(', ') }}; temporary files removed."
+
+- name: Report restricted dependency preview
+  ansible.builtin.debug:
+    msg: "{{ (trust_bound_keys.stdout | from_json).preview }}"
+
+- name: Require verified dependency preview
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (trust_bound_keys.stdout | from_json).verified
+    fail_msg: Restricted dependency preview could not be verified; gate remains closed.
 
 - name: Report safe diagnostic details at increased verbosity
   ansible.builtin.debug:
