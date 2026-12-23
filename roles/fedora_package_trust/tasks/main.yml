@@ -2,6 +2,8 @@
 - name: Initialise package operation gate closed
   ansible.builtin.set_fact:
     fedora_package_operations_authorised: false
+    fedora_verified_repository_candidates: []
+    fedora_authorised_repositories: []
 
 - name: Require Fedora
   ansible.builtin.assert:
@@ -101,6 +103,7 @@
 - name: Initialise safe repository status
   ansible.builtin.set_fact:
     trust_repo_status: []
+    trust_publisher_policy: "{{ fedora_repository_fingerprints | combine(fedora_additional_repository_fingerprints | default({})) }}"
     trust_key_sources: "{{ fedora_approved_key_sources | combine(fedora_additional_approved_key_sources | default({})) }}"
 
 - name: Reduce repository results to safe signature status
@@ -127,6 +130,67 @@
   loop_control:
     label: "{{ item.id }}"
 
+- name: Inspect publisher key contents without importing keys
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import json, pathlib, subprocess, sys, tempfile, urllib.request
+        source = sys.argv[1]
+        try:
+            if source.startswith("file:///"):
+                data = pathlib.Path(source[7:]).read_bytes()
+            elif source.startswith("https://"):
+                with urllib.request.urlopen(source, timeout=20) as response:
+                    if not response.geturl().startswith("https://"):
+                        raise ValueError("Non-HTTPS redirect")
+                    data = response.read(1048577)
+            else:
+                raise ValueError("Unsupported key source")
+            if not data or len(data) > 1048576:
+                raise ValueError("Invalid key size")
+            with tempfile.TemporaryDirectory(prefix="fedora-trust-") as home:
+                result = subprocess.run(
+                    ["gpg", "--homedir", home, "--no-options", "--batch",
+                     "--no-tty", "--with-colons", "--show-keys"],
+                    input=data, capture_output=True, timeout=20, check=True)
+            fingerprints = []
+            primary = False
+            for line in result.stdout.decode().splitlines():
+                fields = line.split(":")
+                if fields[0] in ("pub", "sub"):
+                    primary = fields[0] == "pub"
+                elif fields[0] == "fpr" and primary:
+                    fingerprints.append(fields[9].lower())
+                    primary = False
+            print(json.dumps({"fingerprints": sorted(set(fingerprints))}))
+        except Exception as exc:
+            print(json.dumps({"fingerprints": [], "error": type(exc).__name__}))
+      - "{{ trust_key_sources[item] }}"
+  loop: "{{ trust_enabled_ids }}"
+  when: trust_publisher_policy.get(item, []) | length > 0
+  register: trust_publisher_results
+  changed_when: false
+  check_mode: false
+
+- name: Derive independently eligible repository list
+  ansible.builtin.set_fact:
+    fedora_verified_repository_candidates: "{{ fedora_verified_repository_candidates + [item.item] }}"
+  loop: "{{ trust_publisher_results.results }}"
+  when:
+    - not (item.skipped | default(false))
+    - (item.stdout | from_json).fingerprints | length > 0
+    - (item.stdout | from_json).fingerprints | difference(trust_publisher_policy[item.item]) | length == 0
+    - trust_publisher_policy[item.item] | difference((item.stdout | from_json).fingerprints) | length == 0
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Report excluded repository publishers
+  ansible.builtin.debug:
+    msg: "WARNING: {{ item }} excluded; publisher fingerprint policy missing or key contents not verified."
+  loop: "{{ trust_enabled_ids | difference(fedora_verified_repository_candidates) | sort }}"
+
 - name: Report safe diagnostic details at increased verbosity
   ansible.builtin.debug:
     verbosity: 1
@@ -140,4 +204,5 @@
     msg:
       - "PASS: {{ trust_enabled_ids | length }} enabled repositories match candidate policy; RPM signature checks enabled; key sources match policy."
       - "PASS: {{ trust_keys.stdout_lines | length }} installed RPM key identities approved."
-      - "BLOCKED: package operations not authorised; publisher key content validation and full enforcement integration incomplete."
+      - "Verified publisher candidates: {{ fedora_verified_repository_candidates | sort | join(', ') }}"
+      - "BLOCKED: package operations not authorised; transaction enforcement integration incomplete."
