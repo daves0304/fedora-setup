@@ -1,6 +1,6 @@
 # Engineering status
 
-## Checkpoint — 22 December 2026
+## Checkpoint — 23 December 2026
 
 - Repository: daves0304/fedora-setup, main.
 - Last accepted software release: v0.3.1.
@@ -14,12 +14,12 @@ Stateless session recovery was tested in a fresh ChatGPT conversation at setup b
 
 ## Next action
 
-Power role committed at 1986794. Next perform Fedora syntax check, check mode, application, convergence and reboot verification. No runtime validation or acceptance yet.
+Power role runtime and AC behaviour validated; see TESTING.md. Further suspend investigation on the legacy ASUS laptop is deferred by Dave until replacement hardware is available. Continue remaining v0.4 work; no permanent sleep-mode override requested.
 
 ## Outstanding work
 
-- Power role implemented but not yet tested; manual AC observations are recorded in TESTING.md.
-- Logged-in GNOME AC idle/lid tests and battery tests remain outstanding.
+- Power role convergence, drift repair, reboot and GDM/GNOME AC idle/lid tests passed. Battery lid suspend initiated correctly; deep resume failed, temporary s2idle resumed once. Retest on replacement laptop.
+- Battery idle, explicit suspend/shutdown and clean-install verification remain outstanding. v0.4 is not yet accepted.
 - Review deprecated fact injection, interpreter selection, check mode, loop readability, remaining firewall exposure and bootstrap inconsistencies.
 - Accessibility and hardware objectives remain in ROADMAP.md.
 - Formal traceability and wider restructuring are deferred.
