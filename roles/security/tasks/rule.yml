@@ -6,7 +6,16 @@
   changed_when: false
   failed_when: firewall_query.rc not in [0, 1]
   check_mode: false
+- name: Predict trusted SSH rule addition ({{ firewall_scope }})
+  ansible.builtin.debug:
+    msg: "Would add trusted SSH rule in {{ firewall_scope }} configuration"
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - firewall_query.rc == 1
 - name: Apply rule ({{ firewall_scope }})
   ansible.builtin.command:
     argv: "{{ firewall_args + ['--add-rich-rule=' + ssh_rule] }}"
-  when: firewall_query.rc == 1
+  when:
+    - not ansible_check_mode
+    - firewall_query.rc == 1
