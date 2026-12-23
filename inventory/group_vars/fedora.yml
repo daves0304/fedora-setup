@@ -1,0 +1,9 @@
+---
+fedora_approved_repositories:
+  - fedora
+  - updates
+  - fedora-cisco-openh264
+# Verified against https://fedoraproject.org/security/ on 2026-12-23.
+fedora_approved_signing_fingerprints:
+  "45":
+    - 4f50a6114cd5c6976a7f1179655a4b02f577861e
