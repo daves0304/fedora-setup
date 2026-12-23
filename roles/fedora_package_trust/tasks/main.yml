@@ -212,7 +212,7 @@
 
 - name: Derive effective restricted repository identities
   ansible.builtin.set_fact:
-    trust_restricted_ids: "{{ trust_restricted_repos.stdout_lines[1:] | reject('match', '^\\\\s*$') | map('regex_replace', '^([^ ]+).*$', '\\\\1') | list }}"
+    trust_restricted_ids: "{{ trust_restricted_repos.stdout_lines[1:] | reject('match', '^\\s*$') | map('regex_replace', '^([^ ]+).*$', '\\1') | list }}"
 
 - name: Verify exact repository restriction
   ansible.builtin.assert:
