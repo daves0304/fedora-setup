@@ -1,5 +1,5 @@
 ---
-- name: Discover Fedora initialisation and lifecycle state
+- name: Manage Fedora initialisation and lifecycle state
   hosts: fedora_workstation
   gather_facts: true
   roles:
@@ -7,3 +7,9 @@
       tags: [lifecycle]
     - role: fedora_initialisation
       tags: [initialisation]
+  post_tasks:
+    - name: Report lifecycle outcome
+      ansible.builtin.include_role:
+        name: lifecycle
+        tasks_from: report
+      tags: [always]
