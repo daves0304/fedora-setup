@@ -23,6 +23,10 @@ Current roles, in execution order:
 
 The desktop role also runs under the accessibility tag. Configuration should converge on repeated execution. Privileged system configuration and normal-user GNOME configuration must be distinguished. Native commands require explicit attention to idempotence and check-mode behaviour.
 
+## Python management
+
+Fedora owns system Python and /usr/bin/python3; do not replace its symlink or redirect it through alternatives. Bootstrap installs distribution-managed Ansible prerequisites, not the latest upstream Python. Inventory explicitly selects /usr/bin/python3 for managed-node module execution; the Ansible controller runtime is a separate concern. Future development tooling may retain multiple Python versions using user-scoped pyenv selection and project virtual environments. Development interpreter selection must not alter the system or administrative execution environment.
+
 ## Accessibility
 
 The workstation must support effective operation with limited sight. Current inventory includes text scaling and a monospace font preference. A terminal profile may override the system font. Orca laptop keyboard operation, natural Piper speech, speech controls, terminal font, magnification, contrast and accessible login remain development objectives, not completed features.
