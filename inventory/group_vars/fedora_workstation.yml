@@ -20,3 +20,6 @@ fedora_additional_repository_fingerprints:
     - eb4c1bfd4f042f6dddccec917721f63bd38b4796
   rpmfusion-nonfree-nvidia-driver: []
   rpmfusion-nonfree-steam: []
+
+flatpak_updates_automatic: true
+flatpak_updates_frequency: weekly
