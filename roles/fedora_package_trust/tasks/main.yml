@@ -191,6 +191,40 @@
     msg: "WARNING: {{ item }} excluded; publisher fingerprint policy missing or key contents not verified."
   loop: "{{ trust_enabled_ids | difference(fedora_verified_repository_candidates) | sort }}"
 
+- name: Construct restricted DNF repository arguments
+  ansible.builtin.set_fact:
+    fedora_restricted_dnf_args: "{{ ['--disable-repo=*'] + (fedora_verified_repository_candidates | sort | map('regex_replace', '^', '--enable-repo=') | list) }}"
+
+- name: Require at least one verified repository for restriction test
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_verified_repository_candidates | length > 0
+    fail_msg: No verified repositories; package operations remain blocked.
+
+- name: Inspect effective restricted DNF repository set
+  become: true
+  ansible.builtin.command:
+    argv: "{{ ['dnf'] + fedora_restricted_dnf_args + ['repolist', '--enabled'] }}"
+  register: trust_restricted_repos
+  changed_when: false
+  check_mode: false
+
+- name: Derive effective restricted repository identities
+  ansible.builtin.set_fact:
+    trust_restricted_ids: "{{ trust_restricted_repos.stdout_lines[1:] | reject('match', '^\\\\s*$') | map('regex_replace', '^([^ ]+).*$', '\\\\1') | list }}"
+
+- name: Verify exact repository restriction
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - trust_restricted_ids | sort == fedora_verified_repository_candidates | sort
+    fail_msg: "Repository restriction mismatch; effective={{ trust_restricted_ids }}, expected={{ fedora_verified_repository_candidates }}"
+
+- name: Report verified transaction repository restriction
+  ansible.builtin.debug:
+    msg: "PASS: restricted DNF repository set: {{ trust_restricted_ids | sort | join(', ') }}"
+
 - name: Report safe diagnostic details at increased verbosity
   ansible.builtin.debug:
     verbosity: 1
