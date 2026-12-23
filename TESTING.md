@@ -66,3 +66,9 @@ Implementation baseline c351646 (power role enabled at 1986794). Reported intera
 Development laptop ASUS X411UA, BIOS X411UA.300 dated 08/04/2017, kernel 7.2.11-300.fc45.x86_64. Advertises s2idle and deep, default deep. Battery reported 83.2% design capacity and 98% charge. fwupd offered Secure Boot database updates but no system firmware update through configured sources. No firmware installed.
 
 Dave directed on 23 December that further suspend investigation on this nine-year-old laptop be deferred until a replacement laptop is available. Record deep resume as failed, not waived as a pass; s2idle is a demonstrated temporary alternative, not a permanent configuration or proven reliable workaround. No additional power-role changes requested. Revalidate suspend/resume on replacement hardware. Battery idle behaviour, explicit suspend/shutdown and clean-install verification remain outstanding. Software release acceptance remains a separate decision.
+
+## v0.4 — interpreter and role cleanup regression (23 December 2026)
+
+- Fedora 45, Python 3.15.0, ansible-core 2.22.1. Explicit /usr/bin/python3 inventory selection (f50fc11); Python policy documented in f3bb182 and b3264eb. Syntax check passed. Initial check run stopped at sudo authentication because -K was omitted; rerun with -K passed (ok=28 changed=0 failed=0 skipped=9), with no interpreter discovery warning.
+- Desktop and accessibility fact references and loop labels updated in 0c916cc and f6a84a2. Local checkout f6a84a2: syntax check, full check/diff and normal execution passed. Both runs: ok=28 changed=0 unreachable=0 failed=0 skipped=9 rescued=0 ignored=0. No interpreter discovery or fact-injection warnings; concise schema/key labels observed for both roles. Existing configuration converged; drift correction and broader check-mode semantics were not exercised by this regression.
+- Tested, not release acceptance. Wider check-mode review remains outstanding.
