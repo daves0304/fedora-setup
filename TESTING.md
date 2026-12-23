@@ -85,3 +85,7 @@ Implementation baseline: `d107fcebf0ea24e6787e7db47e6b9b4d8198d9d4`.
 - Deferred to disposable VM or fresh installation: accessibility drift, broad SSH removal prediction, absent policy directories, unavailable/stopped firewalld prerequisites. Do not disrupt working accessibility or SSH solely for testing. Fresh installation remains untested.
 
 Check-mode improvements tested within this coverage; v0.4 not yet accepted or tagged.
+
+### Inventory graph regression — 23 December 2026
+
+Baseline 0e9a3e59004c85fccb3911413a4ad7f0c0635b99. Fast-forward from d107fce succeeded. Inventory graph confirmed localhost membership of workstation, linux, linux_workstation, fedora and fedora_workstation, including multiple inheritance paths. Effective host variables matched all ten previous values. Syntax check passed. Full check mode: ok=32 changed=0 skipped=17. Normal execution: ok=30 changed=0 skipped=19. Both had zero failed, unreachable, rescued or ignored tasks; no warnings reported. No workstation configuration changes reported. Regression passed; acceptance remains with Dave.
