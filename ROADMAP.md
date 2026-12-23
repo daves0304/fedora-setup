@@ -50,3 +50,5 @@ Explore PXE/iPXE, Kickstart and dedicated home infrastructure, including switch/
 ## Cross-cutting work
 
 Capture requirements, design rationale, observations and tests now. Introduce more formal traceability when the wider engineering framework is ready. Revisit priorities with Dave before materially changing scope.
+
+Engineering backlog: introduce pre-commit YAML parsing and Ansible syntax validation, with repeatable repository-side checks, before implementation reaches the workstation. Motivated by package trust test 5 syntax regression. No new tooling selected yet.
