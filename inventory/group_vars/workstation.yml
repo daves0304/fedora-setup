@@ -1,9 +1,2 @@
 ---
-trusted_subnet: 192.168.0.0/24
-firewall_zone: FedoraWorkstation
-text_scale: 2.0
-terminal_font: Monospace 24
-power_ac_idle_action: nothing
-power_lid_battery_action: suspend
-power_lid_ac_action: ignore
-power_lid_docked_action: ignore
+# Cross-platform workstation policy belongs here.
