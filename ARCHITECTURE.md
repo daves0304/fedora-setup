@@ -12,16 +12,23 @@ Build a reproducible, accessible Fedora GNOME workstation. Accessibility is a pr
 
 ## Configuration design
 
-The current site.yml targets the workstation inventory group using a local connection and gathered facts. Inventory and group variables are YAML. Use local roles and ansible.builtin modules only; no Galaxy, external collections or project INI configuration.
+The current site.yml targets the fedora_workstation inventory group using a local connection and gathered facts. Inventory and group variables are YAML. Use local roles and ansible.builtin modules only; no Galaxy, external collections or project INI configuration.
 
 Current roles, in execution order:
 
 - base: operating system prerequisites.
 - security: selected firewall zone and trusted SSH access.
 - desktop: GNOME desktop configuration.
+- power: AC availability and lid policy.
 - accessibility: accessibility configuration.
 
 The desktop role also runs under the accessibility tag. Configuration should converge on repeated execution. Privileged system configuration and normal-user GNOME configuration must be distinguished. Native commands require explicit attention to idempotence and check-mode behaviour.
+
+## Inventory architecture
+
+Inventory is a YAML directed acyclic graph, not a single inheritance tree. Purpose and operating system are independent classification dimensions. Linux is the supported scope; other distributions and server groups are introduced when needed. The current localhost belongs to workstation, linux, linux_workstation, fedora and fedora_workstation. The combined Fedora workstation group inherits from linux_workstation and fedora; linux_workstation inherits from workstation and linux. Fedora-specific roles target fedora_workstation rather than every workstation.
+
+Variables have one natural owner at the broadest appropriate group. Avoid duplicate definitions across unrelated groups; deliberate overrides belong in more specific groups and must be documented. Host connection and interpreter settings remain host-specific. Linux owns trusted_subnet; linux_workstation owns systemd lid policy; fedora_workstation owns the Fedora firewall zone and current GNOME-specific settings until a desktop classification is needed. Workstation is reserved for generic workstation policy. Future Fedora target release belongs in group_vars/fedora.yml; this change does not introduce upgrade behaviour.
 
 ## Python management
 
