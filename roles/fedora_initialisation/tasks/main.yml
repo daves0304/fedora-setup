@@ -1,0 +1,55 @@
+---
+- name: Require Fedora for initial update discovery
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Fedora'
+
+- name: Inspect native offline transaction state
+  become: true
+  ansible.builtin.stat:
+    path: /usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml
+  register: fedora_offline_state
+
+- name: Inspect offline transaction boot markers
+  become: true
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - /system-update
+    - /etc/system-update
+  register: fedora_offline_markers
+
+- name: Read native offline transaction metadata
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import json, tomllib
+        with open('/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml', 'rb') as f:
+            data = tomllib.load(f)
+        def select(d):
+            if 'status' in d:
+                return {k: d.get(k) for k in ('status', 'system_releasever', 'target_releasever', 'cmd_line')}
+            for v in d.values():
+                if isinstance(v, dict):
+                    result = select(v)
+                    if result:
+                        return result
+            return {}
+        print(json.dumps(select(data)))
+  check_mode: false
+  changed_when: false
+  register: fedora_offline_metadata
+  when: fedora_offline_state.stat.exists
+
+- name: Report initial update discovery
+  ansible.builtin.debug:
+    msg:
+      - "Installed Fedora: {{ ansible_facts['distribution_major_version'] }}"
+      - "Offline state present: {{ fedora_offline_state.stat.exists }}"
+      - "Offline metadata: {{ fedora_offline_metadata.stdout | default('{}') | from_json }}"
+      - "Boot markers present: {{ fedora_offline_markers.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      - "Discovery only; no transaction armed, cancelled or applied."
