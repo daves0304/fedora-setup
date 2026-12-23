@@ -49,3 +49,5 @@ Maintenance policy increment: post-probe regression passed at 54fcc86 (TESTING.m
 Maintenance checkpoint: tests 1–3 passed. Inventory policy and native update discovery implemented; GNOME Software preferences converged with automatic downloads disabled, manual updates and notification preferences retained. Managed scheduled updates remain blocked; temporary automatic maintenance gap accepted. Actual notification delivery, user-level timer discovery, transaction enforcement and scheduling remain outstanding.
 
 Maintenance scheduling checkpoint: tests 4 and 5a–c passed for disabled unit installation, idempotence, independent calendar/state/command verification and deliberate execution refusal. Timers remain disabled. Laptop maintenance windows require agreement before activation; transaction trust integration, lock contention and timer drift prediction remain outstanding. Intentional failed service states from test 5c require cleanup.
+
+Test 5d PASS: intentional maintenance service failures cleared; zero failed system units reported. Disabled scheduling infrastructure test sequence complete. No activation authorised.
