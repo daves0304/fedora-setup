@@ -47,3 +47,22 @@ Record the baseline, configuration, test conditions, procedure, expected result,
 Baseline: fedora-setup 51dcf1c; fedora-bootstrap cd9ee05. Dave opened a fresh ChatGPT session using the README recovery prompt and supplied its recovery report for review. The report correctly identified both repository baselines, engineering responsibilities, architecture, accepted v0.3.1 release, v0.4 objective, historical manual AC evidence, outstanding tests and the next power-role task. It reported no changes or tests during recovery. A subsequent Fedora git pull --ff-only reported already up to date, and the setup HEAD was independently checked before recording this result. The bootstrap repository's unchanged state was reported by the fresh session, not independently rechecked during this assessment. Full recovery transcript is not archived in this repository.
 
 Result: passed. Dave explicitly accepted the stateless recovery capability on 22 December 2026. This acceptance concerns the engineering workflow, not a new software release.
+
+## v0.4 power role — 22–23 December 2026
+
+Implementation baseline c351646 (power role enabled at 1986794). Reported interactive tests:
+
+- Syntax, check mode and repeated application passed. Steady state power-only recap: ok=9 changed=0 failed=0 skipped=3.
+- Logind file drift, GDM file drift, GNOME setting drift and missing managed files: check mode predicted changes, application repaired drift and subsequent runs converged. GDM database compilation observed. Missing directories and clean installation not tested.
+- Two full playbook runs: ok=28 changed=0 failed=0 skipped=9. Existing accessibility and firewall checks passed.
+- 8a: reboot and SSH recovery passed.
+- 8b–8e: AC unattended without SSH, GDM lid open (1h55), GDM lid closed (1h08), GNOME lid open (1h02), GNOME lid closed (2h22): passed; no suspend/hibernate journal entries.
+- 8f: battery lid suspend initiation passed; journal at 09:48:07 on 23 December recorded systemd suspend and kernel PM: suspend entry (deep).
+- 8g: resume failed; no recorded suspend exit, no SSH or local response after lid opening, Shift, brief power button press or AC reconnection. Forced power cycle restored operation at 10:04:53. Earlier ACPI unexpected lid state firmware warning observed; root cause unconfirmed.
+- 8h: temporary runtime selection of s2idle; suspend entry 10:14:28, exit 10:16:25, user slice thawed, SSH recovered without reboot. Passed once.
+
+### Deferred hardware limitation
+
+Development laptop ASUS X411UA, BIOS X411UA.300 dated 08/04/2017, kernel 7.2.11-300.fc45.x86_64. Advertises s2idle and deep, default deep. Battery reported 83.2% design capacity and 98% charge. fwupd offered Secure Boot database updates but no system firmware update through configured sources. No firmware installed.
+
+Dave directed on 23 December that further suspend investigation on this nine-year-old laptop be deferred until a replacement laptop is available. Record deep resume as failed, not waived as a pass; s2idle is a demonstrated temporary alternative, not a permanent configuration or proven reliable workaround. No additional power-role changes requested. Revalidate suspend/resume on replacement hardware. Battery idle behaviour, explicit suspend/shutdown and clean-install verification remain outstanding. Software release acceptance remains a separate decision.
