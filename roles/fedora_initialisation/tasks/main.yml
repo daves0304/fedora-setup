@@ -227,9 +227,19 @@
         lifecycle_initialisation_status: "{{ 'Completion verified; would persist record' if ansible_check_mode else 'Complete' }}"
         lifecycle_initialisation_warning: "{{ (fedora_initial_verified.stdout | from_json).signature_warning }}"
 
+- name: Read persistent completion record
+  become: true
+  ansible.builtin.slurp:
+    src: /var/lib/fedora-setup/initialisation-complete.json
+  register: fedora_initial_completed_record
+  when:
+    - fedora_initial_complete.stat.exists
+    - not fedora_initial_checkpoint.stat.exists
+
 - name: Report previously completed initialisation
   ansible.builtin.set_fact:
     lifecycle_initialisation_status: Complete
+    lifecycle_initialisation_warning: "{{ (fedora_initial_completed_record.content | b64decode | from_json).verification.signature_warning }}"
   when:
     - fedora_initial_complete.stat.exists
     - not fedora_initial_checkpoint.stat.exists
