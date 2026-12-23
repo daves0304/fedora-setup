@@ -1,0 +1,58 @@
+---
+- name: Discover installed system service and timer definitions
+  ansible.builtin.command:
+    argv: [systemctl, list-unit-files, --type=service,timer, --no-legend, --no-pager]
+  register: maintenance_unit_files
+  changed_when: false
+  check_mode: false
+
+- name: Discover active system timers
+  ansible.builtin.command:
+    argv: [systemctl, list-timers, --all, --no-legend, --no-pager]
+  register: maintenance_timers
+  changed_when: false
+  check_mode: false
+
+- name: Report update-related system unit definitions
+  ansible.builtin.debug:
+    msg: "{{ maintenance_unit_files.stdout_lines | select('search', '(?i)(dnf|packagekit|flatpak|fwupd|system-update|system-upgrade|offline-update|gnome-software)') | list }}"
+
+- name: Report update-related system timers
+  ansible.builtin.debug:
+    msg: "{{ maintenance_timers.stdout_lines | select('search', '(?i)(dnf|packagekit|flatpak|fwupd|system-update|system-upgrade|offline-update|gnome-software)') | list }}"
+
+- name: Check executing user's session bus
+  ansible.builtin.stat:
+    path: "/run/user/{{ ansible_facts['user_uid'] }}/bus"
+  register: maintenance_session_bus
+
+- name: Read GNOME Software update preferences
+  ansible.builtin.command:
+    argv: [gsettings, get, org.gnome.software, "{{ item }}"]
+  environment:
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+  loop:
+    - allow-updates
+    - download-updates
+    - download-updates-notify
+    - show-upgrade-prerelease
+  register: maintenance_gnome_settings
+  changed_when: false
+  check_mode: false
+  when:
+    - ansible_facts['user_uid'] | int != 0
+    - maintenance_session_bus.stat.exists
+
+- name: Report GNOME Software update preferences
+  ansible.builtin.debug:
+    msg: "{{ item.item }}: {{ item.stdout }}"
+  loop: "{{ maintenance_gnome_settings.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not (item.skipped | default(false))
+
+- name: Report unavailable workstation session
+  ansible.builtin.debug:
+    msg: "WARNING: GNOME Software preferences not inspected; non-root workstation session bus unavailable."
+  when: ansible_facts['user_uid'] | int == 0 or not maintenance_session_bus.stat.exists
