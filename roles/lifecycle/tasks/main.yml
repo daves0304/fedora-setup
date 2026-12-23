@@ -1,0 +1,19 @@
+---
+- name: Validate reboot authorisation
+  ansible.builtin.assert:
+    that:
+      - automatic_reboot_allowed is boolean
+    fail_msg: automatic_reboot_allowed must be a YAML boolean.
+
+- name: Determine reboot orchestration capability
+  ansible.builtin.set_fact:
+    lifecycle_remote_reboot_capable: "{{ (ansible_connection | default('ssh')) in ['ssh', 'paramiko'] and inventory_hostname not in ['localhost', '127.0.0.1', '::1'] and (ansible_host | default(inventory_hostname)) not in ['localhost', '127.0.0.1', '::1'] }}"
+    lifecycle_reboot_requested: false
+
+- name: Report lifecycle safeguards
+  ansible.builtin.debug:
+    msg:
+      - "Remote reboot capability: {{ lifecycle_remote_reboot_capable }}"
+      - "Automatic reboot authorised: {{ automatic_reboot_allowed }}"
+      - "Check mode: {{ ansible_check_mode }}"
+      - "Discovery increment only; no reboot execution implemented."
