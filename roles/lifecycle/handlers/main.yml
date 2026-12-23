@@ -1,0 +1,5 @@
+---
+- name: Record lifecycle reboot request
+  listen: Reboot required
+  ansible.builtin.set_fact:
+    lifecycle_reboot_requested: true
