@@ -15,11 +15,11 @@
 
 - name: Report update-related system unit definitions
   ansible.builtin.debug:
-    msg: "{{ maintenance_unit_files.stdout_lines | select('search', '(?i)(dnf|packagekit|flatpak|fwupd|system-update|system-upgrade|offline-update|gnome-software)') | list }}"
+    msg: "{{ maintenance_unit_files.stdout_lines | select('search', '(?i)(fedora-setup-|dnf|packagekit|flatpak|fwupd|system-update|system-upgrade|offline-update|gnome-software)') | list }}"
 
 - name: Report update-related system timers
   ansible.builtin.debug:
-    msg: "{{ maintenance_timers.stdout_lines | select('search', '(?i)(dnf|packagekit|flatpak|fwupd|system-update|system-upgrade|offline-update|gnome-software)') | list }}"
+    msg: "{{ maintenance_timers.stdout_lines | select('search', '(?i)(fedora-setup-|dnf|packagekit|flatpak|fwupd|system-update|system-upgrade|offline-update|gnome-software)') | list }}"
 
 - name: Check executing user's session bus
   ansible.builtin.stat:

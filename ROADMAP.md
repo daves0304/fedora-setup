@@ -53,4 +53,4 @@ Capture requirements, design rationale, observations and tests now. Introduce mo
 
 Engineering backlog: introduce pre-commit YAML parsing and Ansible syntax validation, with repeatable repository-side checks, before implementation reaches the workstation. Motivated by package trust test 5 syntax regression. No new tooling selected yet.
 
-Maintenance scheduling design follow-up: review laptop versus server maintenance windows before activation. Current daily/weekly systemd defaults resolve to midnight; user raised suitability for laptops. Consider separate inventory-controlled calendar windows, AC power, missed-run recovery, no wake from suspend, overlap handling and accessible notifications. Exact policy not yet agreed; timers remain disabled.
+Maintenance scheduling design follow-up: laptop opportunities agreed (see ARCHITECTURE.md); implement success-based due tracking, retries, AC eligibility verification, overlap handling and accessible notifications before activation. Server-specific policies remain future work. Timers remain disabled.

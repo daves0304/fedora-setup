@@ -52,8 +52,13 @@
   loop: "{{ maintenance_schedules }}"
   loop_control:
     label: "{{ item.name }}"
-  when: not ansible_check_mode
+  # In check mode the template cannot create a missing unit. Existing units
+  # can still be inspected by systemd_service's native check-mode support.
+  when: >-
+    not ansible_check_mode or
+    (maintenance_unit_files.stdout_lines | select('match',
+    '^fedora-setup-' ~ item.name ~ '[.]timer\s') | list | length > 0)
 
 - name: Report scheduling safety boundary
   ansible.builtin.debug:
-    msg: "Managed maintenance timers must remain disabled; service commands deliberately fail without installing packages. Check mode predicts unit file changes only."
+    msg: "Managed maintenance timers must remain disabled; service commands deliberately fail without installing packages. Check mode predicts unit file changes and state drift for installed timers. Due-state execution is not implemented."

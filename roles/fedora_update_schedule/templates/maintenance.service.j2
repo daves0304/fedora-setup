@@ -1,5 +1,8 @@
 [Unit]
 Description=Fedora setup {{ item.name }} maintenance (execution blocked)
+{% if maintenance_requires_ac %}
+ConditionACPower=true
+{% endif %}
 
 [Service]
 Type=oneshot

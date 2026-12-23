@@ -17,6 +17,23 @@
           - security_updates_frequency in ['daily', 'weekly']
           - routine_updates_frequency in ['daily', 'weekly']
           - flatpak_updates_frequency in ['daily', 'weekly']
+          - maintenance_requires_ac is boolean
+          - maintenance_opportunity_calendar is string
+          - maintenance_opportunity_calendar | length > 0
+          - maintenance_opportunity_calendar.splitlines() == [maintenance_opportunity_calendar]
+          - maintenance_opportunity_delay_seconds is integer
+          - maintenance_opportunity_delay_seconds >= 0
+          - maintenance_opportunity_delay_seconds <= 300
+
+    - name: Validate maintenance opportunity calendar
+      ansible.builtin.command:
+        argv:
+          - systemd-analyze
+          - calendar
+          - --
+          - "{{ maintenance_opportunity_calendar }}"
+      check_mode: false
+      changed_when: false
 
     - name: Refuse downgrade targets
       ansible.builtin.assert:
@@ -33,6 +50,8 @@
           - "Security RPM updates: desired automatic={{ security_updates_automatic }}, frequency={{ security_updates_frequency }}"
           - "Routine RPM updates: desired automatic={{ routine_updates_automatic }}, frequency={{ routine_updates_frequency }}"
           - "Flatpak updates: desired automatic={{ flatpak_updates_automatic }}, frequency={{ flatpak_updates_frequency }}"
+          - "Maintenance opportunities: {{ maintenance_opportunity_calendar }}; random delay up to {{ maintenance_opportunity_delay_seconds }} seconds; AC required={{ maintenance_requires_ac }}"
+          - "Due frequencies will be measured from successful completion; due-state tracking is not implemented yet."
           - "Automatic reboot policy: {{ automatic_reboot_allowed }}; no reboot execution implemented here."
           - "BLOCKED: managed update execution not enabled; package trust integration incomplete."
           - "Discover native update mechanisms before applying GNOME Software policy."

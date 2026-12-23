@@ -1,10 +1,11 @@
 [Unit]
-Description=Fedora setup {{ item.name }} maintenance schedule
+Description=Fedora setup {{ item.name }} maintenance opportunities
 
 [Timer]
-OnCalendar={{ item.frequency }}
+OnCalendar={{ maintenance_opportunity_calendar }}
 Persistent=true
-RandomizedDelaySec=30min
+RandomizedDelaySec={{ maintenance_opportunity_delay_seconds }}s
+WakeSystem=false
 Unit=fedora-setup-{{ item.name }}.service
 
 [Install]

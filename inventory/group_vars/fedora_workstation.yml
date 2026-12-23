@@ -24,6 +24,11 @@ fedora_additional_repository_fingerprints:
 flatpak_updates_automatic: true
 flatpak_updates_frequency: weekly
 
+# Maintenance opportunities are independent of update due frequencies.
+maintenance_opportunity_calendar: '*-*-* *:00,30:00'
+maintenance_opportunity_delay_seconds: 300
+maintenance_requires_ac: true
+
 gnome_software_update_preferences:
   allow-updates: true
   download-updates: false
