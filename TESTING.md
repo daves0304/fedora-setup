@@ -109,3 +109,5 @@ At f3506ed, syntax passed; initialisation check and first normal run each ok=21 
 Reporting retest at 3807510: check and normal each ok=17 changed=0 skipped=16 failed=0 unreachable=0. Persistent signature warning true, initialisation complete, no reboot requested, corrected safeguard wording. PASS.
 
 Package trust discovery test at 908abe3: syntax PASS; check and normal each ok=8 changed=0 failed=0 skipped=0 unreachable=0. Six enabled repositories, one installed Fedora key, effective RPM signature assertions passed. No Ansible warnings. Discovery only; independent key approval and historical offline verification remain outstanding.
+
+Package trust test 2 at e297bdf: check mode ok=13 changed=0 failed=0; repository and installed key assertions passed; excessive raw configuration output identified. Test 3 at 9dd6d96: syntax PASS, check and normal each ok=13 changed=0 failed=0 skipped=1 unreachable=0. Six approved enabled repositories and one approved installed key identity reported; raw configuration censored. Verbose and negative paths not yet tested. Independent publisher fingerprint verification and offline warning investigation remain outstanding.
