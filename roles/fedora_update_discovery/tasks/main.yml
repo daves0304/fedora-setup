@@ -1,7 +1,7 @@
 ---
 - name: Discover installed system service and timer definitions
   ansible.builtin.command:
-    argv: [systemctl, list-unit-files, --type=service,timer, --no-legend, --no-pager]
+    argv: [systemctl, list-unit-files, "--type=service,timer", --no-legend, --no-pager]
   register: maintenance_unit_files
   changed_when: false
   check_mode: false
