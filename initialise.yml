@@ -1,0 +1,9 @@
+---
+- name: Discover Fedora initialisation and lifecycle state
+  hosts: fedora_workstation
+  gather_facts: true
+  roles:
+    - role: lifecycle
+      tags: [lifecycle]
+    - role: fedora_initialisation
+      tags: [initialisation]
