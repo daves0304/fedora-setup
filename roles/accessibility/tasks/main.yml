@@ -26,10 +26,22 @@
       register: current_settings
       changed_when: false
       check_mode: false
+    - name: Predict changed settings
+      ansible.builtin.debug:
+        msg: "Would set {{ item.item[0] }} {{ item.item[1] }} to {{ item.item[2] }}"
+      loop: "{{ current_settings.results }}"
+      loop_control:
+        label: "{{ item.item[0] }} {{ item.item[1] }}"
+      changed_when: true
+      when:
+        - ansible_check_mode
+        - item.stdout != (item.item[2] | string)
     - name: Apply changed settings
       ansible.builtin.command:
         argv: [gsettings, set, "{{ item.item[0] }}", "{{ item.item[1] }}", "{{ item.item[2] | string }}"]
       loop: "{{ current_settings.results }}"
       loop_control:
         label: "{{ item.item[0] }} {{ item.item[1] }}"
-      when: item.stdout != (item.item[2] | string)
+      when:
+        - not ansible_check_mode
+        - item.stdout != (item.item[2] | string)
