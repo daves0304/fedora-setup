@@ -7,6 +7,18 @@
         name: firewalld
         enabled: true
         state: started
+    - name: Verify firewall query prerequisites in check mode
+      ansible.builtin.command: firewall-cmd --state
+      register: firewall_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: ansible_check_mode
+    - name: Require running firewall for check-mode queries
+      ansible.builtin.assert:
+        that: firewall_state.rc | default(1) == 0
+        fail_msg: Check mode requires an installed and running firewalld to inspect live rules; it will not install or start it.
+      when: ansible_check_mode
     - name: Inspect active zones
       ansible.builtin.command: firewall-cmd --get-active-zones
       register: active_zones
