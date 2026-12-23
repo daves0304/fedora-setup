@@ -34,7 +34,7 @@ Discover capabilities, select laptop-specific configuration and investigate Wake
 
 ## v0.7 — workstation environment
 
-Applications, Git identity, shell environment and backup arrangements.
+Applications, Git identity, shell environment and backup arrangements. Multiple development Python versions using pyenv and project virtual environments; preserve Fedora system Python and separate Ansible execution. See ARCHITECTURE.md.
 
 ## v1.0 — reproducible accessible workstation
 
