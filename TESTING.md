@@ -93,3 +93,7 @@ Baseline 0e9a3e59004c85fccb3911413a4ad7f0c0635b99. Fast-forward from d107fce suc
 ### Lifecycle discovery regression — 23 December 2026
 
 Baseline e4ff763. Fast-forward and syntax check passed. Check and normal initialise.yml each ok=9 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0. Both reported remote capability false, automatic reboot authorised false, Fedora 45, download-complete transaction from dnf5daemon-server with source and target 45, no boot markers. No transaction mutation. Handler execution and site regression not exercised by this test.
+
+### Initialisation checkpoint regression — 23 December 2026
+
+Baseline da5948b. Fast-forward and syntax check passed. Check mode ok=17 changed=2 skipped=7, predicting state directory and checkpoint creation. First normal run ok=18 changed=2 skipped=7, creating both and executing shared Reboot required handler. Repeat normal run ok=17 changed=0 skipped=7, reading persistent checkpoint, validating unchanged same-boot metadata and recovering reboot request. All runs zero failed, unreachable, rescued and ignored; no warnings reported. Fedora 45 same-release download-complete transaction from dnf5daemon-server remained present and unarmed. No reboot or patch installation. Post-reboot verification, completion certification, remote orchestration and site regression remain outstanding.
