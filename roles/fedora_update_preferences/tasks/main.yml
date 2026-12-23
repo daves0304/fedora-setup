@@ -1,0 +1,66 @@
+---
+- name: Require a non-root workstation session for update preference management
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - ansible_facts['user_uid'] | int != 0
+      - maintenance_session_bus.stat.exists
+    fail_msg: Workstation session unavailable; GNOME update preferences not managed.
+
+- name: Validate GNOME Software preference policy
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - gnome_software_update_preferences.keys() | sort == ['allow-updates', 'download-updates', 'download-updates-notify', 'show-upgrade-prerelease'] | sort
+      - gnome_software_update_preferences.values() | reject('boolean') | list | length == 0
+
+- name: Manage GNOME Software update preferences
+  environment:
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+  block:
+    - name: Predict GNOME Software preference changes
+      ansible.builtin.debug:
+        msg: "{{ item.item }}: {{ item.stdout }} -> {{ gnome_software_update_preferences[item.item] | ternary('true', 'false') }}"
+      loop: "{{ maintenance_gnome_settings.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: true
+      when:
+        - ansible_check_mode
+        - item.stdout != (gnome_software_update_preferences[item.item] | ternary('true', 'false'))
+
+    - name: Apply differing GNOME Software preferences
+      ansible.builtin.command:
+        argv: [gsettings, set, org.gnome.software, "{{ item.item }}", "{{ gnome_software_update_preferences[item.item] | ternary('true', 'false') }}"]
+      loop: "{{ maintenance_gnome_settings.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - not ansible_check_mode
+        - item.stdout != (gnome_software_update_preferences[item.item] | ternary('true', 'false'))
+
+    - name: Read effective GNOME Software preferences after application
+      ansible.builtin.command:
+        argv: [gsettings, get, org.gnome.software, "{{ item.key }}"]
+      loop: "{{ gnome_software_update_preferences | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: maintenance_gnome_effective
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Verify effective GNOME Software preferences
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - item.stdout == (item.item.value | ternary('true', 'false'))
+        fail_msg: "GNOME Software preference did not converge: {{ item.item.key }}"
+      loop: "{{ maintenance_gnome_effective.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when: not ansible_check_mode
+
+- name: Report GNOME Software ownership policy
+  ansible.builtin.debug:
+    msg: "{{ 'CHECK: GNOME Software preference changes predicted only.' if ansible_check_mode else 'PASS: GNOME Software preferences verified.' }} Managed update execution remains blocked; notification delivery not yet verified."
