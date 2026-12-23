@@ -1,0 +1,38 @@
+---
+- name: Validate desired Fedora workstation maintenance policy
+  hosts: fedora_workstation
+  gather_facts: true
+  tasks:
+    - name: Validate maintenance policy types and supported frequencies
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - ansible_facts['distribution'] == 'Fedora'
+          - fedora_target_release is integer
+          - fedora_target_release > 0
+          - security_updates_automatic is boolean
+          - routine_updates_automatic is boolean
+          - flatpak_updates_automatic is boolean
+          - automatic_reboot_allowed is boolean
+          - security_updates_frequency in ['daily', 'weekly']
+          - routine_updates_frequency in ['daily', 'weekly']
+          - flatpak_updates_frequency in ['daily', 'weekly']
+
+    - name: Refuse downgrade targets
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - ansible_facts['distribution_major_version'] | int <= fedora_target_release
+        fail_msg: Installed Fedora release exceeds inventory target; downgrade is not supported.
+
+    - name: Report desired maintenance policy and execution status
+      ansible.builtin.debug:
+        msg:
+          - "Fedora installed: {{ ansible_facts['distribution_major_version'] }}; target: {{ fedora_target_release }}"
+          - "Release action: {{ 'same-release maintenance' if ansible_facts['distribution_major_version'] | int == fedora_target_release else 'upgrade preparation required; not implemented' }}"
+          - "Security RPM updates: desired automatic={{ security_updates_automatic }}, frequency={{ security_updates_frequency }}"
+          - "Routine RPM updates: desired automatic={{ routine_updates_automatic }}, frequency={{ routine_updates_frequency }}"
+          - "Flatpak updates: desired automatic={{ flatpak_updates_automatic }}, frequency={{ flatpak_updates_frequency }}"
+          - "Automatic reboot policy: {{ automatic_reboot_allowed }}; no reboot execution implemented here."
+          - "BLOCKED: managed update execution not enabled; package trust integration incomplete."
+          - "Existing native update mechanisms unchanged; their policy is not yet managed."
