@@ -42,3 +42,7 @@ Use independent purpose and operating-system classifications with combined group
 ## Ansible-first implementation
 
 Use Ansible for managed state changes. Manual commands are for discovery, diagnostics and independent verification; necessary operator interventions require explicit agreement and documentation. Test the actual implementation rather than manually preparing the desired state. Local controller reboot is an explicit operator checkpoint.
+
+### Accessible reporting
+
+Use quiet successful assertions, compact loop items and concise summaries. Report actionable failures and warnings. Gate safe diagnostic detail behind increased verbosity; protect raw configuration and credentials with no_log, including on failure. Never dump secrets even at increased verbosity.
