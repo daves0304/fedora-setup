@@ -34,3 +34,7 @@ A commit does not imply testing or acceptance.
 ## Stateless session recovery
 
 The project shall not depend on the conversational memory of any AI assistant. Maintain sufficient engineering knowledge and project state in the authoritative repository to enable a new engineering session to resume without previous conversations. AGENTS.md provides the entry point; STATUS.md records meaningful engineering checkpoints. Initial recovery is read-only until a shared understanding is established.
+
+## Inventory conventions
+
+Use independent purpose and operating-system classifications with combined groups where needed. Assign each variable a natural owner; avoid conflicting peer-group definitions and document intentional more-specific overrides. Introduce groups as needed, not every hypothetical combination. Privileged command blocks supplied for interactive testing start with sudo -v so authentication precedes diagnostic output; retain normal-user execution for user settings.
