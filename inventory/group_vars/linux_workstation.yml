@@ -1,0 +1,4 @@
+---
+power_lid_battery_action: suspend
+power_lid_ac_action: ignore
+power_lid_docked_action: ignore
