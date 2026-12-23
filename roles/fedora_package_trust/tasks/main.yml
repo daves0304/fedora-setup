@@ -136,7 +136,7 @@
       - /usr/bin/python3
       - -c
       - |
-        import json, pathlib, subprocess, sys, tempfile, urllib.request
+        import base64, hashlib, json, pathlib, subprocess, sys, tempfile, urllib.request
         source = sys.argv[1]
         try:
             if source.startswith("file:///"):
@@ -164,13 +164,16 @@
                 elif fields[0] == "fpr" and primary:
                     fingerprints.append(fields[9].lower())
                     primary = False
-            print(json.dumps({"fingerprints": sorted(set(fingerprints))}))
+            print(json.dumps({"fingerprints": sorted(set(fingerprints)),
+                              "sha256": hashlib.sha256(data).hexdigest(),
+                              "key_data": base64.b64encode(data).decode("ascii")}))
         except Exception as exc:
             print(json.dumps({"fingerprints": [], "error": type(exc).__name__}))
       - "{{ trust_key_sources[item] }}"
   loop: "{{ trust_enabled_ids }}"
   when: trust_publisher_policy.get(item, []) | length > 0
   register: trust_publisher_results
+  no_log: true
   changed_when: false
   check_mode: false
 
@@ -185,6 +188,23 @@
     - trust_publisher_policy[item.item] | difference((item.stdout | from_json).fingerprints) | length == 0
   loop_control:
     label: "{{ item.item }}"
+  no_log: true
+
+- name: Initialise verified key snapshot mapping
+  ansible.builtin.set_fact:
+    trust_verified_key_snapshots: {}
+
+- name: Retain exact validated publisher key material
+  ansible.builtin.set_fact:
+    trust_verified_key_snapshots: "{{ trust_verified_key_snapshots | combine({item.item: (item.stdout | from_json)}) }}"
+  loop: "{{ trust_publisher_results.results }}"
+  when: item.item in fedora_verified_repository_candidates
+  no_log: true
+
+- name: Report verified key snapshot digests
+  ansible.builtin.debug:
+    msg: "{{ item }}: SHA256 {{ trust_verified_key_snapshots[item].sha256 }}"
+  loop: "{{ fedora_verified_repository_candidates | sort }}"
 
 - name: Report excluded repository publishers
   ansible.builtin.debug:
