@@ -14,13 +14,16 @@ Stateless session recovery was tested in a fresh ChatGPT conversation at setup b
 
 ## Next action
 
+Inventory graph restructuring committed, awaiting local membership, effective-variable and full regression tests. Existing values preserved; site.yml targets fedora_workstation. Check-mode improvements tested (see TESTING.md). Next after inventory regression: update policy design and implementation. Agreed automatic OS and application patching, no automatic reboot/logout or firmware installation; major Fedora upgrade authorised by Git-controlled target release, staged separately with explicit reboot approval. Report newer stable releases without changing target. Existing GNOME Software automatic downloads/install setting and staged same-release Fedora 45 transaction discovered; no changes or cancellation performed. Resolve staged transaction explicitly before enabling competing maintenance mechanisms.
+
+
 Power role runtime and AC behaviour validated; see TESTING.md. Further suspend investigation on the legacy ASUS laptop is deferred by Dave until replacement hardware is available. Continue remaining v0.4 work; no permanent sleep-mode override requested.
 
 ## Outstanding work
 
 - Power role convergence, drift repair, reboot and GDM/GNOME AC idle/lid tests passed. Battery lid suspend initiated correctly; deep resume failed, temporary s2idle resumed once. Retest on replacement laptop.
 - Battery idle, explicit suspend/shutdown and clean-install verification remain outstanding. v0.4 is not yet accepted.
-- Review deprecated fact injection, interpreter selection, check mode, loop readability, remaining firewall exposure and bootstrap inconsistencies.
+- Remaining firewall exposure and bootstrap inconsistencies; deferred check-mode coverage in TESTING.md.
 - Accessibility and hardware objectives remain in ROADMAP.md.
 - Formal traceability and wider restructuring are deferred.
 
