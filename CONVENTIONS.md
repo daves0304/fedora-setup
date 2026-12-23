@@ -37,7 +37,7 @@ The project shall not depend on the conversational memory of any AI assistant. M
 
 ## Inventory conventions
 
-Use independent purpose and operating-system classifications with combined groups where needed. Assign each variable a natural owner; avoid conflicting peer-group definitions and document intentional more-specific overrides. Introduce groups as needed, not every hypothetical combination. Privileged command blocks supplied for interactive testing start with sudo -v so authentication precedes diagnostic output; retain normal-user execution for user settings.
+Use independent purpose and operating-system classifications with combined groups where needed. Assign each variable a natural owner; avoid conflicting peer-group definitions and document intentional more-specific overrides. Introduce groups as needed, not every hypothetical combination. Privileged command blocks supplied for interactive testing start with sudo -v when authentication is required; omit sudo -v and Ansible -K on Dave's current passwordless-sudo development laptop as requested. Retain normal-user execution for user settings.
 
 ## Ansible-first implementation
 
@@ -48,3 +48,5 @@ Use Ansible for managed state changes. Manual commands are for discovery, diagno
 Use quiet successful assertions, compact loop items and concise summaries. Report actionable failures and warnings. Gate safe diagnostic detail behind increased verbosity; protect raw configuration and credentials with no_log, including on failure. Never dump secrets even at increased verbosity.
 
 Reporting terminology: describe suppression of potentially sensitive configuration or log fields as redaction, not censorship. Ansible's built-in `censored due to no_log` message is upstream wording; retain no_log protection and use redaction in project documentation and authored reports.
+
+For accessible systemctl diagnostics, use --no-pager and --full to avoid interactive pagers and truncated lines. Prefer explicitly selected properties and concise readback.
