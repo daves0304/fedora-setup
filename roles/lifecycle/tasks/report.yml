@@ -1,0 +1,10 @@
+---
+- name: Lifecycle summary
+  ansible.builtin.debug:
+    msg:
+      - "Initialisation: {{ lifecycle_initialisation_status | default('Not evaluated') }}"
+      - "Check mode: {{ ansible_check_mode }}"
+      - "Reboot requested: {{ lifecycle_reboot_requested }}"
+      - "Automatic reboot authorised: {{ automatic_reboot_allowed }}"
+      - "OpenPGP warning in verified transaction: {{ lifecycle_initialisation_warning | default('Not evaluated') }}"
+      - "Required operator action: {{ 'sudo -v && sudo dnf --assumeyes offline reboot (only after explicit approval)' if lifecycle_reboot_requested else 'No offline reboot requested by this play' }}"
