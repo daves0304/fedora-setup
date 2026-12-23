@@ -1,3 +1,9 @@
 ---
 trusted_subnet: 192.168.0.0/24
 package_signature_required: true
+
+# Desired maintenance policy; execution is not yet enabled.
+security_updates_automatic: true
+security_updates_frequency: daily
+routine_updates_automatic: true
+routine_updates_frequency: weekly
