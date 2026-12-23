@@ -10,3 +10,7 @@ fedora_additional_approved_repositories:
 # Active primary key published at https://www.google.com/linuxrepositories/
 fedora_additional_approved_signing_fingerprints:
   - eb4c1bfd4f042f6dddccec917721f63bd38b4796
+fedora_additional_approved_key_sources:
+  google-chrome: https://dl.google.com/linux/linux_signing_key.pub
+  rpmfusion-nonfree-nvidia-driver: "file:///usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-{{ ansible_facts['distribution_major_version'] }}"
+  rpmfusion-nonfree-steam: "file:///usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-{{ ansible_facts['distribution_major_version'] }}"
