@@ -72,3 +72,16 @@ Dave directed on 23 December that further suspend investigation on this nine-yea
 - Fedora 45, Python 3.15.0, ansible-core 2.22.1. Explicit /usr/bin/python3 inventory selection (f50fc11); Python policy documented in f3bb182 and b3264eb. Syntax check passed. Initial check run stopped at sudo authentication because -K was omitted; rerun with -K passed (ok=28 changed=0 failed=0 skipped=9), with no interpreter discovery warning.
 - Desktop and accessibility fact references and loop labels updated in 0c916cc and f6a84a2. Local checkout f6a84a2: syntax check, full check/diff and normal execution passed. Both runs: ok=28 changed=0 unreachable=0 failed=0 skipped=9 rescued=0 ignored=0. No interpreter discovery or fact-injection warnings; concise schema/key labels observed for both roles. Existing configuration converged; drift correction and broader check-mode semantics were not exercised by this regression.
 - Tested, not release acceptance. Wider check-mode review remains outstanding.
+
+### Check-mode improvements — 23 December 2026
+
+Implementation baseline: `d107fcebf0ea24e6787e7db47e6b9b4d8198d9d4`.
+
+- Baseline regression: syntax check passed; full check mode ok=32 changed=0 skipped=17; normal mode ok=30 changed=0 skipped=19.
+- Temporary extra variables (terminal_font Monospace 26, trusted_subnet 192.0.2.0/24, power_ac_idle_action suspend): check mode ok=37 changed=6 skipped=12, predicting two SSH rule additions, font, user AC idle, GDM policy and compilation. Mutation tasks skipped. Initial baseline confirmation failed at sudo authentication; retry passed ok=32 changed=0 skipped=17.
+- Desktop lifecycle: temporary font applied, checked, restored from inventory and checked; change counts 1/0/1/0, ok counts 5/4/5/4. No sudo required.
+- GDM interrupted-run simulation: touch managed source file without changing contents; check/apply/check yielded ok=12/12/11, changed=1/1/0, skipped=4/4/5. Timestamp-based compilation recovery passed; arbitrary corruption not tested.
+- Successful runs had zero failures, unreachable, rescued or ignored tasks and no reported warnings.
+- Deferred to disposable VM or fresh installation: accessibility drift, broad SSH removal prediction, absent policy directories, unavailable/stopped firewalld prerequisites. Do not disrupt working accessibility or SSH solely for testing. Fresh installation remains untested.
+
+Check-mode improvements tested within this coverage; v0.4 not yet accepted or tagged.
