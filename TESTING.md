@@ -145,3 +145,5 @@ Maintenance test 4 at 1977b61: syntax PASS; check ok21 changed2 skipped7, first 
 Maintenance tests 5a/5b: systemd-analyze verify succeeded; all three timers inactive and disabled. Effective calendars daily midnight (security), Monday midnight (routine and Flatpak), next_elapse null. Initial ExecStart output truncated; full readback confirmed all three use /usr/bin/flock --nonblock /run/lock/fedora-setup-maintenance.lock /usr/bin/false, ignore_errors=no, no execution timestamps. PASS for independent unit verification; actual execution guard test pending.
 
 Maintenance test 5c: manually started each blocked security, routine and Flatpak service. All returned start rc1, Result=exit-code, ExecMainStatus=1 as expected. PASS for deliberate execution refusal. Lock contention and real transaction enforcement not tested. Intentional failed unit states require cleanup.
+
+Maintenance test 5d: reset-failed for the three intentionally failed maintenance services succeeded; systemctl --failed reported 0 loaded units listed. PASS; diagnostic cleanup complete.
