@@ -44,3 +44,7 @@
     - name: Manage GNOME Software update ownership preferences
       ansible.builtin.include_role:
         name: fedora_update_preferences
+
+    - name: Configure disabled maintenance scheduling infrastructure
+      ansible.builtin.include_role:
+        name: fedora_update_schedule
