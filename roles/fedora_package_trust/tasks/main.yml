@@ -19,10 +19,23 @@
   changed_when: false
   check_mode: false
 
-- name: Read repository trust settings
+- name: Derive enabled repository identities
+  ansible.builtin.set_fact:
+    trust_enabled_ids: "{{ trust_repos.stdout_lines[1:] | reject('match', '^\\s*$') | map('regex_replace', '^([^ ]+).*$', '\\1') | list }}"
+    trust_allowed_keys: "{{ fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]) }}"
+
+- name: Validate repository approval
+  ansible.builtin.assert:
+    that:
+      - trust_enabled_ids | length > 0
+      - trust_enabled_ids | difference(fedora_approved_repositories + (fedora_additional_approved_repositories | default([]))) | length == 0
+    fail_msg: "Unexpected enabled repositories: {{ trust_enabled_ids | difference(fedora_approved_repositories + (fedora_additional_approved_repositories | default([]))) }}"
+
+- name: Read each enabled repository trust configuration
   become: true
   ansible.builtin.command:
-    argv: [dnf, "--dump-repo-config=*"]
+    argv: [dnf, "--dump-repo-config={{ item }}"]
+  loop: "{{ trust_enabled_ids }}"
   register: trust_repo_config
   changed_when: false
   check_mode: false
@@ -34,19 +47,42 @@
   changed_when: false
   check_mode: false
 
-- name: Report package trust discovery
+- name: Report repository trust settings
   ansible.builtin.debug:
     msg:
-      - "{{ trust_main.stdout_lines | select('search', 'gpg|signature') | list }}"
-      - "{{ trust_repos.stdout_lines }}"
-      - "{{ trust_repo_config.stdout_lines | select('search', '^\\[|gpg|signature') | list }}"
-      - "{{ trust_keys.stdout_lines }}"
-      - "Discovery only: fingerprints and repository approval not yet independently verified."
+      repository: "{{ item.item }}"
+      settings: "{{ item.stdout_lines | select('search', 'gpg|signature') | list }}"
+  loop: "{{ trust_repo_config.results }}"
+  loop_control:
+    label: "{{ item.item }}"
 
-- name: Validate configured RPM signature checks
+- name: Report global trust and installed keys
+  ansible.builtin.debug:
+    msg:
+      global: "{{ trust_main.stdout_lines | select('search', 'gpg|signature') | list }}"
+      installed_keys: "{{ trust_keys.stdout_lines }}"
+      approved_fingerprints: "{{ trust_allowed_keys }}"
+      note: Third-party key fingerprints and repository key source validation pending.
+
+- name: Validate global RPM signature policy
   ansible.builtin.assert:
     that:
+      - package_signature_required | bool
       - "'pkg_gpgcheck = 1' in trust_main.stdout_lines"
-      - "(trust_repo_config.stdout_lines | select('match', '^pkg_gpgcheck = ') | list | length) > 0"
-      - "(trust_repo_config.stdout_lines | select('match', '^pkg_gpgcheck = ') | reject('equalto', 'pkg_gpgcheck = 1') | list | length) == 0"
-    fail_msg: RPM signature policy requires investigation.
+
+- name: Validate enabled repository RPM signature policy
+  ansible.builtin.assert:
+    that:
+      - "'pkg_gpgcheck = 1' in item.stdout_lines"
+  loop: "{{ trust_repo_config.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Validate installed RPM key fingerprints
+  ansible.builtin.assert:
+    that:
+      - trust_allowed_keys | length > 0
+      - item is match('^gpg-pubkey-[0-9a-f]{40}-[0-9a-f]+$')
+      - item.split('-')[2] in trust_allowed_keys
+    fail_msg: "Unapproved or unsupported RPM key identity: {{ item }}"
+  loop: "{{ trust_keys.stdout_lines }}"
