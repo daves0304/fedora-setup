@@ -1,18 +1,18 @@
 ---
 - name: Verify desktop user and session bus
   ansible.builtin.stat:
-    path: "/run/user/{{ ansible_user_uid }}/bus"
+    path: "/run/user/{{ ansible_facts['user_uid'] }}/bus"
   register: desktop_bus
 - name: Require normal user with session bus
   ansible.builtin.assert:
     that:
-      - ansible_user_uid | int != 0
+      - ansible_facts['user_uid'] | int != 0
       - desktop_bus.stat.exists
     fail_msg: Run as the logged-in GNOME user, not root.
 - name: Configure user settings
   environment:
-    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_user_uid }}/bus"
-    XDG_RUNTIME_DIR: "/run/user/{{ ansible_user_uid }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
   vars:
     settings:
       - [org.gnome.desktop.a11y.applications, screen-reader-enabled, 'true']
@@ -21,6 +21,8 @@
       ansible.builtin.command:
         argv: [gsettings, get, "{{ item[0] }}", "{{ item[1] }}"]
       loop: "{{ settings }}"
+      loop_control:
+        label: "{{ item[0] }} {{ item[1] }}"
       register: current_settings
       changed_when: false
       check_mode: false
@@ -28,4 +30,6 @@
       ansible.builtin.command:
         argv: [gsettings, set, "{{ item.item[0] }}", "{{ item.item[1] }}", "{{ item.item[2] | string }}"]
       loop: "{{ current_settings.results }}"
+      loop_control:
+        label: "{{ item.item[0] }} {{ item.item[1] }}"
       when: item.stdout != (item.item[2] | string)
