@@ -1,0 +1,59 @@
+---
+- name: Define managed maintenance schedules
+  ansible.builtin.set_fact:
+    maintenance_schedules:
+      - name: security
+        frequency: "{{ security_updates_frequency }}"
+      - name: routine
+        frequency: "{{ routine_updates_frequency }}"
+      - name: flatpak
+        frequency: "{{ flatpak_updates_frequency }}"
+
+- name: Install blocked maintenance service definitions
+  become: true
+  ansible.builtin.template:
+    src: maintenance.service.j2
+    dest: "/etc/systemd/system/fedora-setup-{{ item.name }}.service"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ maintenance_schedules }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: maintenance_service_units
+
+- name: Install maintenance timer definitions
+  become: true
+  ansible.builtin.template:
+    src: maintenance.timer.j2
+    dest: "/etc/systemd/system/fedora-setup-{{ item.name }}.timer"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ maintenance_schedules }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: maintenance_timer_units
+
+- name: Reload systemd when definitions change
+  become: true
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - not ansible_check_mode
+    - maintenance_service_units.changed or maintenance_timer_units.changed
+
+- name: Keep managed maintenance timers stopped and disabled
+  become: true
+  ansible.builtin.systemd_service:
+    name: "fedora-setup-{{ item.name }}.timer"
+    enabled: false
+    state: stopped
+  loop: "{{ maintenance_schedules }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode
+
+- name: Report scheduling safety boundary
+  ansible.builtin.debug:
+    msg: "Managed maintenance timers must remain disabled; service commands deliberately fail without installing packages. Check mode predicts unit file changes only."
