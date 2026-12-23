@@ -82,6 +82,12 @@
   ansible.builtin.set_fact:
     fedora_initial_pending: "{{ (fedora_initial_saved.content | b64decode | from_json) if fedora_initial_checkpoint.stat.exists else {} }}"
 
+- name: Inspect completed initialisation record
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/fedora-setup/initialisation-complete.json
+  register: fedora_initial_complete
+
 - name: Validate pending transaction before first checkpoint
   ansible.builtin.assert:
     that:
@@ -92,6 +98,7 @@
       - not fedora_initial_armed
     fail_msg: Unexpected offline transaction; stop for investigation without changing it.
   when:
+    - not fedora_initial_complete.stat.exists
     - not fedora_initial_checkpoint.stat.exists
     - fedora_offline_state.stat.exists or fedora_initial_armed
 
@@ -104,6 +111,7 @@
     group: root
     mode: '0700'
   when:
+    - not fedora_initial_complete.stat.exists
     - not fedora_initial_checkpoint.stat.exists
     - fedora_offline_state.stat.exists
 
@@ -113,6 +121,7 @@
   changed_when: true
   when:
     - ansible_check_mode
+    - not fedora_initial_complete.stat.exists
     - not fedora_initial_checkpoint.stat.exists
     - fedora_offline_state.stat.exists
 
@@ -126,6 +135,7 @@
     content: "{{ {'boot_id': fedora_initial_boot.stdout, 'release': ansible_facts['distribution_major_version'], 'transaction': fedora_initial_metadata} | to_nice_json }}\n"
   when:
     - not ansible_check_mode
+    - not fedora_initial_complete.stat.exists
     - not fedora_initial_checkpoint.stat.exists
     - fedora_offline_state.stat.exists
   notify: Reboot required
@@ -156,31 +166,84 @@
     msg: Initial update pending. Stop here; offline reboot requires explicit operator approval. No reboot command executed.
   when: lifecycle_reboot_requested or (ansible_check_mode and not fedora_initial_checkpoint.stat.exists and fedora_offline_state.stat.exists)
 
-- name: Inspect offline update history after boot changed
-  become: true
-  ansible.builtin.command:
-    argv: [dnf, offline, log]
-  check_mode: false
-  changed_when: false
-  register: fedora_initial_history
+- name: Verify and complete initialisation after reboot
   when:
     - fedora_initial_checkpoint.stat.exists
     - fedora_initial_pending.boot_id != fedora_initial_boot.stdout
+  block:
+    - name: Require cleared transaction and unchanged release
+      ansible.builtin.assert:
+        that:
+          - not fedora_offline_state.stat.exists
+          - not fedora_initial_armed
+          - fedora_initial_pending.release | string == ansible_facts['distribution_major_version'] | string
 
-- name: Report post-reboot verification evidence
-  ansible.builtin.debug:
-    msg:
-      - "Previous boot: {{ fedora_initial_pending.boot_id }}"
-      - "Current boot: {{ fedora_initial_boot.stdout }}"
-      - "Offline history: {{ fedora_initial_history.stdout }}"
-      - "Completion not yet certified; verify transaction outcome before clearing checkpoint."
+    - name: Find offline transaction boot after checkpoint creation
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import json, subprocess, re, sys
+            since = '@' + str(int(float(sys.argv[1])))
+            output = subprocess.check_output(['journalctl', '--no-pager', '--since', since, '-u', 'dnf5-offline-transaction.service', '-o', 'json'], text=True)
+            boots = {}
+            for line in output.splitlines():
+                entry = json.loads(line)
+                boot = entry.get('_BOOT_ID', '')
+                if re.fullmatch(r'[0-9a-f]{32}', boot):
+                    boots.setdefault(boot, []).append(entry.get('MESSAGE', ''))
+            if len(boots) != 1:
+                sys.exit('Expected exactly one offline transaction boot after checkpoint')
+            boot, messages = next(iter(boots.items()))
+            if not any(m == 'Transaction complete! Cleaning up and rebooting...' for m in messages):
+                sys.exit('No positive transaction completion message')
+            if not any(m == 'dnf5-offline-transaction.service: Deactivated successfully.' for m in messages):
+                sys.exit('No successful service termination message')
+            print(json.dumps({'offline_boot': boot, 'signature_warning': any('skipped OpenPGP checks' in m for m in messages)}))
+          - "{{ fedora_initial_checkpoint.stat.mtime }}"
+      check_mode: false
+      changed_when: false
+      register: fedora_initial_verified
+
+    - name: Persist verified completion before removing pending checkpoint
+      become: true
+      ansible.builtin.copy:
+        dest: /var/lib/fedora-setup/initialisation-complete.json
+        owner: root
+        group: root
+        mode: '0600'
+        content: "{{ {'checkpoint': fedora_initial_pending, 'verification': fedora_initial_verified.stdout | from_json} | to_nice_json }}\n"
+
+    - name: Remove verified pending checkpoint
+      become: true
+      ansible.builtin.file:
+        path: /var/lib/fedora-setup/initialisation-pending.json
+        state: absent
+
+    - name: Report verified initialisation
+      ansible.builtin.set_fact:
+        lifecycle_initialisation_status: "{{ 'Completion verified; would persist record' if ansible_check_mode else 'Complete' }}"
+        lifecycle_initialisation_warning: "{{ (fedora_initial_verified.stdout | from_json).signature_warning }}"
+
+- name: Report previously completed initialisation
+  ansible.builtin.set_fact:
+    lifecycle_initialisation_status: Complete
   when:
-    - fedora_initial_checkpoint.stat.exists
-    - fedora_initial_pending.boot_id != fedora_initial_boot.stdout
+    - fedora_initial_complete.stat.exists
+    - not fedora_initial_checkpoint.stat.exists
 
 - name: Report absence of initial transaction
-  ansible.builtin.debug:
-    msg: No staged initial transaction or pending checkpoint; no reboot required by initialisation.
+  ansible.builtin.set_fact:
+    lifecycle_initialisation_status: No staged initial transaction
   when:
+    - not fedora_initial_complete.stat.exists
     - not fedora_initial_checkpoint.stat.exists
     - not fedora_offline_state.stat.exists
+
+- name: Report pending initialisation
+  ansible.builtin.set_fact:
+    lifecycle_initialisation_status: Pending operator reboot
+    lifecycle_reboot_requested: true
+  when: lifecycle_reboot_requested or (ansible_check_mode and not fedora_initial_complete.stat.exists and not fedora_initial_checkpoint.stat.exists and fedora_offline_state.stat.exists)
