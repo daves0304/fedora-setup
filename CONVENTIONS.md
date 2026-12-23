@@ -46,3 +46,5 @@ Use Ansible for managed state changes. Manual commands are for discovery, diagno
 ### Accessible reporting
 
 Use quiet successful assertions, compact loop items and concise summaries. Report actionable failures and warnings. Gate safe diagnostic detail behind increased verbosity; protect raw configuration and credentials with no_log, including on failure. Never dump secrets even at increased verbosity.
+
+Reporting terminology: describe suppression of potentially sensitive configuration or log fields as redaction, not censorship. Ansible's built-in `censored due to no_log` message is upstream wording; retain no_log protection and use redaction in project documentation and authored reports.
