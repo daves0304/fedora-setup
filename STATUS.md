@@ -30,3 +30,6 @@ Power role runtime and AC behaviour validated; see TESTING.md. Further suspend i
 ## Recovery and acceptance
 
 No known blocker to continuing lifecycle design; offline update execution requires explicit reboot approval. Confirm current source and repository access in each new session. Dave determines acceptance. Historical observations are not formal qualification evidence. Update this record at meaningful engineering checkpoints, not every commit.
+
+
+23 December checkpoint: initialisation completion and post-update site regression passed at f3506ed. Positive path complete on development laptop; fresh install and negative paths outstanding. Reporting corrections pending retest. Investigate OpenPGP warning before enabling scheduled updates. No release acceptance or tag yet.
