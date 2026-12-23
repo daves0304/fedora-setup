@@ -6,7 +6,16 @@
   changed_when: false
   failed_when: firewall_query.rc not in [0, 1]
   check_mode: false
+- name: Predict broad SSH service removal ({{ firewall_scope }})
+  ansible.builtin.debug:
+    msg: "Would remove broad SSH service in {{ firewall_scope }} configuration"
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - firewall_query.rc == 0
 - name: Apply remove ({{ firewall_scope }})
   ansible.builtin.command:
     argv: "{{ firewall_args + ['--remove-service=' + 'ssh'] }}"
-  when: firewall_query.rc == 0
+  when:
+    - not ansible_check_mode
+    - firewall_query.rc == 0
