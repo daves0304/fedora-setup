@@ -1,0 +1,38 @@
+---
+- name: Inspect maintenance due state without recording completion
+  become: true
+  ansible.builtin.script:
+    cmd: "maintenance_state.py {{ item.name }} {{ item.frequency }}"
+    executable: /usr/bin/python3
+  loop: "{{ maintenance_schedules }}"
+  loop_control:
+    label: "{{ item.name }}"
+  check_mode: false
+  changed_when: false
+  register: maintenance_due_results
+
+# Validate existing state before creating directories; do not follow or repair
+# unexpected state paths or trust malformed records.
+- name: Ensure persistent maintenance state directories
+  become: true
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+    follow: false
+  loop:
+    - /var/lib/fedora-setup
+    - /var/lib/fedora-setup/maintenance
+
+- name: Report independent maintenance due state
+  ansible.builtin.debug:
+    msg: "{{ item.stdout | from_json }}"
+  loop: "{{ maintenance_due_results.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Report maintenance state safety boundary
+  ansible.builtin.debug:
+    msg: "Due state is informational only. No completion recorded, no package operation authorised, no timer started."

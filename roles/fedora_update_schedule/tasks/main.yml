@@ -61,4 +61,4 @@
 
 - name: Report scheduling safety boundary
   ansible.builtin.debug:
-    msg: "Managed maintenance timers must remain disabled; service commands deliberately fail without installing packages. Check mode predicts unit file changes and state drift for installed timers. Due-state execution is not implemented."
+    msg: "Managed maintenance timers must remain disabled; service commands deliberately fail without installing packages. Check mode predicts unit file changes and state drift for installed timers. Due-state reporting is separate; update execution is not implemented."
