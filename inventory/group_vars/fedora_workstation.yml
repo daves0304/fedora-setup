@@ -1,0 +1,5 @@
+---
+firewall_zone: FedoraWorkstation
+text_scale: 2.0
+terminal_font: Monospace 24
+power_ac_idle_action: nothing
