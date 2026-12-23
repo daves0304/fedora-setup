@@ -38,3 +38,7 @@ The project shall not depend on the conversational memory of any AI assistant. M
 ## Inventory conventions
 
 Use independent purpose and operating-system classifications with combined groups where needed. Assign each variable a natural owner; avoid conflicting peer-group definitions and document intentional more-specific overrides. Introduce groups as needed, not every hypothetical combination. Privileged command blocks supplied for interactive testing start with sudo -v so authentication precedes diagnostic output; retain normal-user execution for user settings.
+
+## Ansible-first implementation
+
+Use Ansible for managed state changes. Manual commands are for discovery, diagnostics and independent verification; necessary operator interventions require explicit agreement and documentation. Test the actual implementation rather than manually preparing the desired state. Local controller reboot is an explicit operator checkpoint.
