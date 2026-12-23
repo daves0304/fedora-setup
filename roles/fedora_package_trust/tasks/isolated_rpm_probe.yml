@@ -1,0 +1,77 @@
+---
+# Deferred experimental tasks; not included by the operational role.
+# Verify RPM database and keyring isolation before executing on a disposable host.
+- name: Verify signed Fedora RPM against isolated key databases
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import base64, hashlib, json, pathlib, subprocess, sys, tempfile, os
+        snapshots = json.load(sys.stdin)
+        stage = "initialisation"
+        env = dict(os.environ, LC_ALL="C")
+        def run(args):
+            return subprocess.run(args, capture_output=True, text=True,
+                                  timeout=300, env=env)
+        try:
+            with tempfile.TemporaryDirectory(prefix="fedora-rpm-test-") as directory:
+                root = pathlib.Path(directory)
+                snapshot = snapshots["fedora"]
+                data = base64.b64decode(snapshot["key_data"], validate=True)
+                if hashlib.sha256(data).hexdigest() != snapshot["sha256"]:
+                    raise ValueError("Snapshot digest mismatch")
+                key = root / "fedora.key"
+                key.write_bytes(data)
+                stage = "download"
+                download = run(["dnf", "--disable-repo=*", "--enable-repo=fedora",
+                                "--setopt=fedora.gpgkey=" + key.as_uri(),
+                                "--setopt=skip_if_unavailable=False", "--assumeno",
+                                "download", "--destdir=" + directory, "hello"])
+                packages = list(root.glob("hello-*.rpm"))
+                if download.returncode != 0 or len(packages) != 1:
+                    print(json.dumps({"verified": False, "stage": "download",
+                                      "exit": download.returncode}))
+                    sys.exit(0)
+                stage = "database initialisation"
+                trusted = root / "trusted"
+                empty = root / "empty"
+                trusted.mkdir()
+                empty.mkdir()
+                for db in (trusted, empty):
+                    if run(["rpm", "--dbpath", str(db), "--initdb"]).returncode:
+                        raise ValueError("Temporary RPM database initialisation failed")
+                stage = "temporary key import"
+                if run(["rpmkeys", "--dbpath", str(trusted), "--import", str(key)]).returncode:
+                    raise ValueError("Temporary key import failed")
+                stage = "signature verification"
+                good = run(["rpmkeys", "--dbpath", str(trusted), "--checksig", "--verbose", str(packages[0])])
+                bad = run(["rpmkeys", "--dbpath", str(empty), "--checksig", "--verbose", str(packages[0])])
+                signed = any("signature" in line.lower() and "OK" in line
+                             for line in good.stdout.splitlines())
+                missing = "NOKEY" in (bad.stdout + bad.stderr).upper() or "NOTFOUND" in (bad.stdout + bad.stderr).upper()
+                print(json.dumps({"verified": good.returncode == 0 and signed and bad.returncode != 0 and missing,
+                                  "package": packages[0].name, "trusted_exit": good.returncode,
+                                  "untrusted_exit": bad.returncode, "signature_ok": signed,
+                                  "missing_key": missing}))
+        except Exception as exc:
+            print(json.dumps({"verified": False, "stage": stage,
+                              "error": type(exc).__name__, "detail": str(exc) if isinstance(exc, ValueError) else ""}))
+    stdin: "{{ trust_verified_key_snapshots | to_json }}"
+  register: trust_rpm_probe
+  no_log: true
+  changed_when: false
+  check_mode: false
+
+- name: Report isolated RPM signature verification
+  ansible.builtin.debug:
+    msg: "{{ trust_rpm_probe.stdout | from_json }}"
+
+- name: Require trusted signature and missing-key rejection
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (trust_rpm_probe.stdout | from_json).verified
+    fail_msg: Isolated RPM signature test not verified; gate remains closed.
+
