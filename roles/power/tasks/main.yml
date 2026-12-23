@@ -88,13 +88,44 @@
       register: power_gdm_policy
       when: not ansible_check_mode or power_dirs.results[1].stat.exists
 
+    - name: Predict policy files in missing directories
+      ansible.builtin.debug:
+        msg: "Would create {{ item.path }}"
+      loop:
+        - {path: /etc/systemd/logind.conf.d/90-fedora-power.conf, exists: "{{ power_dirs.results[0].stat.exists }}"}
+        - {path: /etc/dconf/db/gdm.d/90-fedora-power, exists: "{{ power_dirs.results[1].stat.exists }}"}
+      loop_control:
+        label: "{{ item.path }}"
+      changed_when: true
+      when:
+        - ansible_check_mode
+        - not (item.exists | bool)
+
     - name: Inspect compiled GDM database
       ansible.builtin.stat:
         path: /etc/dconf/db/gdm
       register: power_gdm_db
 
+    - name: Inspect GDM source directory timestamp
+      ansible.builtin.stat:
+        path: /etc/dconf/db/gdm.d
+      register: power_gdm_source_dir
+
+    - name: Inspect GDM policy timestamp
+      ansible.builtin.stat:
+        path: /etc/dconf/db/gdm.d/90-fedora-power
+      register: power_gdm_source_file
+
+    - name: Predict GDM database compilation
+      ansible.builtin.debug:
+        msg: Would compile GDM database
+      changed_when: true
+      when:
+        - ansible_check_mode
+        - power_gdm_policy.changed or not power_gdm_db.stat.exists or not power_dirs.results[1].stat.exists or (power_gdm_source_dir.stat.mtime | default(0) > power_gdm_db.stat.mtime | default(0)) or (power_gdm_source_file.stat.mtime | default(0) > power_gdm_db.stat.mtime | default(0))
+
     - name: Compile GDM database
       ansible.builtin.command: dconf update
       when:
         - not ansible_check_mode
-        - power_gdm_policy.changed or not power_gdm_db.stat.exists
+        - power_gdm_policy.changed or not power_gdm_db.stat.exists or (power_gdm_source_dir.stat.mtime | default(0) > power_gdm_db.stat.mtime | default(0)) or (power_gdm_source_file.stat.mtime | default(0) > power_gdm_db.stat.mtime | default(0))
