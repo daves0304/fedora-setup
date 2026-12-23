@@ -1,0 +1,11 @@
+[Unit]
+Description=Fedora setup {{ item.name }} maintenance schedule
+
+[Timer]
+OnCalendar={{ item.frequency }}
+Persistent=true
+RandomizedDelaySec=30min
+Unit=fedora-setup-{{ item.name }}.service
+
+[Install]
+WantedBy=timers.target
