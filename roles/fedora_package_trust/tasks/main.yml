@@ -24,7 +24,7 @@
 - name: Derive enabled repository identities
   ansible.builtin.set_fact:
     trust_enabled_ids: "{{ trust_repos.stdout_lines[1:] | reject('match', '^\\s*$') | map('regex_replace', '^([^ ]+).*$', '\\1') | list }}"
-    trust_allowed_keys: "{{ fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]) }}"
+    trust_allowed_keys: "{{ (fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([])) + (fedora_additional_approved_signing_fingerprints | default([])) }}"
 
 - name: Validate repository approval
   ansible.builtin.assert:
@@ -97,4 +97,4 @@
     msg:
       - "PASS: {{ trust_enabled_ids | length }} enabled repositories approved; RPM signature checks enabled."
       - "PASS: {{ trust_keys.stdout_lines | length }} installed RPM key identities approved."
-      - "Outstanding: third-party fingerprints, key sources, local RPM policy and offline signature warning."
+      - "Outstanding: RPM Fusion fingerprint, key sources, local RPM policy and offline signature warning."
