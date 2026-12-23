@@ -36,3 +36,31 @@
 - name: Report maintenance state safety boundary
   ansible.builtin.debug:
     msg: "Due state is informational only. No completion recorded, no package operation authorised, no timer started."
+
+- name: Probe maintenance eligibility without package operations
+  become: true
+  ansible.builtin.script:
+    cmd: >-
+      maintenance_state.py {{ item.name }} {{ item.frequency }}
+      --eligibility --automatic {{ item.automatic | ternary('true', 'false') }}
+      --requires-ac {{ maintenance_requires_ac | ternary('true', 'false') }}
+    executable: /usr/bin/python3
+  loop: "{{ maintenance_schedules }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode
+  changed_when: false
+  register: maintenance_eligibility_results
+
+- name: Report maintenance eligibility diagnostic
+  ansible.builtin.debug:
+    msg: "{{ item.stdout | from_json }}"
+  loop: "{{ maintenance_eligibility_results.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: not ansible_check_mode
+
+- name: Report check-mode eligibility boundary
+  ansible.builtin.debug:
+    msg: "CHECK: due state inspected; real power/lock eligibility probe skipped. No lock acquired or created."
+  when: ansible_check_mode

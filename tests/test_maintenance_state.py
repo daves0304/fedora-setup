@@ -1,5 +1,8 @@
 """Isolated maintenance state tests; never access the host state directory."""
+from contextlib import contextmanager
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -117,6 +120,143 @@ class MaintenanceStateTests(unittest.TestCase):
             self.status(job="../outside")
         with self.assertRaises(ValueError):
             self.status(frequency="monthly")
+
+
+class EligibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.lock = self.directory / "maintenance.lock"
+        self.calls = []
+
+    def evaluate(self, automatic=True, due=True, requires_ac=True,
+                 power="mains_online", busy=False, trusted=False):
+        def due_probe():
+            self.calls.append("due")
+            return due
+        def power_probe():
+            self.calls.append("power")
+            return power
+        @contextmanager
+        def lock_factory():
+            self.calls.append("lock")
+            try:
+                yield not busy
+            finally:
+                self.calls.append("unlock")
+        def trust_probe():
+            self.calls.append("trust")
+            return trusted
+        return state.eligibility("security", automatic, due_probe, requires_ac,
+                                 power_probe, lock_factory, trust_probe)
+
+    def test_disabled_policy_short_circuits(self):
+        self.assertEqual(self.evaluate(automatic=False)["reason"], "automatic_policy_disabled")
+        self.assertEqual(self.calls, [])
+
+    def test_not_due_short_circuits(self):
+        self.assertEqual(self.evaluate(due=False)["reason"], "not_due")
+        self.assertEqual(self.calls, ["due"])
+
+    def test_offline_and_unknown_power_defer(self):
+        for power, reason in (("mains_offline", "mains_offline"), ("unknown", "power_unknown")):
+            self.calls.clear()
+            result = self.evaluate(power=power)
+            self.assertEqual(result["outcome"], "deferred")
+            self.assertEqual(result["reason"], reason)
+            self.assertEqual(self.calls, ["due", "power"])
+
+    def test_lock_contention_defers_without_trust_probe(self):
+        self.assertEqual(self.evaluate(busy=True)["reason"], "lock_busy")
+        self.assertEqual(self.calls, ["due", "power", "lock", "unlock"])
+
+    def test_closed_trust_gate_blocks_and_releases_lock(self):
+        result = self.evaluate()
+        self.assertEqual((result["outcome"], result["reason"]),
+                         ("blocked", "package_trust_incomplete"))
+        self.assertEqual(self.calls, ["due", "power", "lock", "due", "power", "trust", "unlock"])
+
+    def test_mock_verified_trust_only_reports_eligibility(self):
+        self.assertEqual(self.evaluate(trusted=True)["outcome"], "eligible")
+        self.assertEqual(self.calls, ["due", "power", "lock", "due", "power", "trust", "unlock"])
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_ac_not_required_policy(self):
+        self.assertEqual(self.evaluate(requires_ac=False)["power"], "not_required")
+        self.assertEqual(self.calls, ["due", "lock", "due", "trust", "unlock"])
+
+    def test_due_state_rechecked_under_lock(self):
+        with state.shared_maintenance_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+        due = iter((True, False))
+        result = state.eligibility("security", True, lambda: next(due), True,
+                                   lambda: "mains_online",
+                                   lambda: state.shared_maintenance_lock(self.lock),
+                                   lambda: self.fail("trust checked after due state changed"))
+        self.assertEqual(result["reason"], "not_due_after_lock")
+
+    def test_power_rechecked_under_lock(self):
+        power = iter(("mains_online", "mains_offline"))
+        result = state.eligibility("security", True, lambda: True, True,
+                                   lambda: next(power),
+                                   lambda: state.shared_maintenance_lock(self.lock),
+                                   lambda: self.fail("trust checked after power changed"))
+        self.assertEqual(result["reason"], "mains_offline")
+        self.assertEqual(result["lock"], "acquired")
+
+    def test_real_lock_contention_and_release(self):
+        with state.shared_maintenance_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+            with state.shared_maintenance_lock(self.lock) as second:
+                self.assertFalse(second)
+        with state.shared_maintenance_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+        self.assertTrue(self.lock.exists())
+
+    @unittest.skipUnless(shutil.which("flock"), "util-linux flock not installed")
+    def test_util_linux_flock_interoperability(self):
+        with state.shared_maintenance_lock(self.lock):
+            result = subprocess.run(["flock", "-n", str(self.lock), "/usr/bin/true"])
+            self.assertEqual(result.returncode, 1)
+        result = subprocess.run(["flock", "-n", str(self.lock), "/usr/bin/true"])
+        self.assertEqual(result.returncode, 0)
+
+    def test_lock_release_after_exception(self):
+        with self.assertRaisesRegex(RuntimeError, "simulated"):
+            with state.shared_maintenance_lock(self.lock):
+                raise RuntimeError("simulated")
+        with state.shared_maintenance_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+
+    def test_untrusted_lock_is_error_not_contention(self):
+        self.lock.symlink_to("/dev/null")
+        with self.assertRaises(OSError):
+            with state.shared_maintenance_lock(self.lock):
+                self.fail("symlink accepted")
+        self.lock.unlink()
+        self.lock.touch()
+        self.lock.chmod(0o666)
+        with self.assertRaises(ValueError):
+            with state.shared_maintenance_lock(self.lock):
+                self.fail("writable lock accepted")
+
+    def test_mains_detection_and_unknown_power(self):
+        self.assertEqual(state.mains_power_state(self.directory), "unknown")
+        battery = self.directory / "BAT0"
+        battery.mkdir()
+        (battery / "type").write_text("Battery")
+        self.assertEqual(state.mains_power_state(self.directory), "unknown")
+        mains = self.directory / "AC0"
+        mains.mkdir()
+        (mains / "type").write_text("Mains")
+        self.assertEqual(state.mains_power_state(self.directory), "unknown")
+        (mains / "online").write_text("0")
+        self.assertEqual(state.mains_power_state(self.directory), "mains_offline")
+        (mains / "online").write_text("1")
+        self.assertEqual(state.mains_power_state(self.directory), "mains_online")
+        (mains / "online").write_text("invalid")
+        self.assertEqual(state.mains_power_state(self.directory), "unknown")
 
 
 if __name__ == "__main__":

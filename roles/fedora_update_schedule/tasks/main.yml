@@ -3,10 +3,13 @@
   ansible.builtin.set_fact:
     maintenance_schedules:
       - name: security
+        automatic: "{{ security_updates_automatic }}"
         frequency: "{{ security_updates_frequency }}"
       - name: routine
+        automatic: "{{ routine_updates_automatic }}"
         frequency: "{{ routine_updates_frequency }}"
       - name: flatpak
+        automatic: "{{ flatpak_updates_automatic }}"
         frequency: "{{ flatpak_updates_frequency }}"
 
 - name: Install blocked maintenance service definitions
