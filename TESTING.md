@@ -105,3 +105,5 @@ Baseline 1abb388: site syntax passed, check ok=32 changed=0 skipped=17, normal o
 ### Initialisation completion and post-update regression — 23 December 2026
 
 At f3506ed, syntax passed; initialisation check and first normal run each ok=21 changed=2 skipped=11, repeat ok=16 changed=0 skipped=16. All failed=0, unreachable=0. Journal verification identified the expected offline boot and signature warning. Completion persisted before pending removal; repeat recognised completion. Shared summary appeared before recap. Post-update site check ok=32 changed=0 skipped=17 and normal ok=30 changed=0 skipped=19, no failures or warnings. Positive path passed on development laptop; fresh installation and negative paths remain untested. Reporting follow-up retains the saved signature warning on repeats and removes stale discovery wording; retest pending.
+
+Reporting retest at 3807510: check and normal each ok=17 changed=0 skipped=16 failed=0 unreachable=0. Persistent signature warning true, initialisation complete, no reboot requested, corrected safeguard wording. PASS.
