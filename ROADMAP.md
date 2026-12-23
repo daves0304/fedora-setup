@@ -52,3 +52,5 @@ Explore PXE/iPXE, Kickstart and dedicated home infrastructure, including switch/
 Capture requirements, design rationale, observations and tests now. Introduce more formal traceability when the wider engineering framework is ready. Revisit priorities with Dave before materially changing scope.
 
 Engineering backlog: introduce pre-commit YAML parsing and Ansible syntax validation, with repeatable repository-side checks, before implementation reaches the workstation. Motivated by package trust test 5 syntax regression. No new tooling selected yet.
+
+Maintenance scheduling design follow-up: review laptop versus server maintenance windows before activation. Current daily/weekly systemd defaults resolve to midnight; user raised suitability for laptops. Consider separate inventory-controlled calendar windows, AC power, missed-run recovery, no wake from suspend, overlap handling and accessible notifications. Exact policy not yet agreed; timers remain disabled.
