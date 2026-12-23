@@ -36,3 +36,7 @@
           - "Automatic reboot policy: {{ automatic_reboot_allowed }}; no reboot execution implemented here."
           - "BLOCKED: managed update execution not enabled; package trust integration incomplete."
           - "Existing native update mechanisms unchanged; their policy is not yet managed."
+
+    - name: Discover existing update mechanisms
+      ansible.builtin.include_role:
+        name: fedora_update_discovery
