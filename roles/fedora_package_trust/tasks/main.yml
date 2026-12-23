@@ -291,8 +291,27 @@
                 status = "Transaction resolved and declined"
             else:
                 status = "Preview not verified (DNF exit " + str(result.returncode) + ")"
+            # Choose a small, absent package for a non-empty preview.
+            candidate = next((name for name in ("tree", "hello", "units")
+                              if subprocess.run(["rpm", "-q", name],
+                                  capture_output=True).returncode == 1), None)
+            if candidate is None:
+                raise ValueError("No absent test package available")
+            result = subprocess.run(
+                args + ["--assumeno", "--setopt=skip_if_unavailable=False",
+                        "install", candidate],
+                capture_output=True, text=True, timeout=600,
+                env={**__import__("os").environ, "LC_ALL": "C"})
+            output = result.stdout + "\n" + result.stderr
+            absent = subprocess.run(["rpm", "-q", candidate],
+                                    capture_output=True).returncode == 1
+            declined = (result.returncode == 1 and "Transaction Summary" in output
+                        and "Operation aborted" in output and absent)
             print(json.dumps({"repositories": sorted(paths), "preview": status,
-                              "verified": status in ("No updates available", "Transaction resolved and declined")}))
+                              "verified": status in ("No updates available", "Transaction resolved and declined"),
+                              "test_package": candidate, "declined": declined,
+                              "preview_exit": result.returncode,
+                              "package_absent": absent}))
     stdin: "{{ trust_verified_key_snapshots | to_json }}"
   register: trust_bound_keys
   no_log: true
@@ -320,6 +339,17 @@
     that:
       - (trust_bound_keys.stdout | from_json).verified
     fail_msg: Restricted dependency preview could not be verified; gate remains closed.
+
+- name: Report non-empty transaction preview
+  ansible.builtin.debug:
+    msg: "{{ (trust_bound_keys.stdout | from_json).test_package }}: declined={{ (trust_bound_keys.stdout | from_json).declined }}, absent={{ (trust_bound_keys.stdout | from_json).package_absent }}, DNF exit={{ (trust_bound_keys.stdout | from_json).preview_exit }}"
+
+- name: Require non-empty transaction declined without installation
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (trust_bound_keys.stdout | from_json).declined
+    fail_msg: Non-empty transaction preview not verified; gate remains closed.
 
 - name: Report safe diagnostic details at increased verbosity
   ansible.builtin.debug:
