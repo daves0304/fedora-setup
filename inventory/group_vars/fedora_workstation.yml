@@ -7,3 +7,6 @@ fedora_additional_approved_repositories:
   - google-chrome
   - rpmfusion-nonfree-nvidia-driver
   - rpmfusion-nonfree-steam
+# Active primary key published at https://www.google.com/linuxrepositories/
+fedora_additional_approved_signing_fingerprints:
+  - eb4c1bfd4f042f6dddccec917721f63bd38b4796
