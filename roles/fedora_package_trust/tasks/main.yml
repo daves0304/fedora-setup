@@ -51,9 +51,14 @@
   changed_when: false
   check_mode: false
 
+- name: Initialise safe repository status
+  ansible.builtin.set_fact:
+    trust_repo_status: []
+    trust_key_sources: "{{ fedora_approved_key_sources | combine(fedora_additional_approved_key_sources | default({})) }}"
+
 - name: Reduce repository results to safe signature status
   ansible.builtin.set_fact:
-    trust_repo_status: "{{ (trust_repo_status | default([])) + [{'id': item.item, 'package_signatures': ('pkg_gpgcheck = 1' in item.stdout_lines), 'metadata_signatures': ('repo_gpgcheck = 1' in item.stdout_lines)}] }}"
+    trust_repo_status: "{{ (trust_repo_status | default([])) + [{'id': item.item, 'package_signatures': ('pkg_gpgcheck = 1' in item.stdout_lines), 'key_source_approved': (item.item in trust_key_sources and (item.stdout_lines | select('match', '^gpgkey = ') | list) == ['gpgkey = ' + trust_key_sources[item.item]]), 'metadata_signatures': ('repo_gpgcheck = 1' in item.stdout_lines)}] }}"
   loop: "{{ trust_repo_config.results }}"
   no_log: true
 
@@ -70,6 +75,15 @@
     quiet: true
     that: item.package_signatures
     fail_msg: "RPM signature checking disabled or missing: {{ item.id }}"
+  loop: "{{ trust_repo_status }}"
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: Validate repository key sources
+  ansible.builtin.assert:
+    quiet: true
+    that: item.key_source_approved
+    fail_msg: "Unexpected or missing signing key source: {{ item.id }}"
   loop: "{{ trust_repo_status }}"
   loop_control:
     label: "{{ item.id }}"
@@ -95,6 +109,6 @@
 - name: Report package trust summary
   ansible.builtin.debug:
     msg:
-      - "PASS: {{ trust_enabled_ids | length }} enabled repositories approved; RPM signature checks enabled."
+      - "PASS: {{ trust_enabled_ids | length }} enabled repositories approved; RPM signature checks enabled; key sources match policy."
       - "PASS: {{ trust_keys.stdout_lines | length }} installed RPM key identities approved."
-      - "Outstanding: RPM Fusion fingerprint, key sources, local RPM policy and offline signature warning."
+      - "Outstanding: RPM Fusion fingerprint, key content validation, local RPM policy and offline signature warning."
