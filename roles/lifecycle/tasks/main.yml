@@ -16,4 +16,4 @@
       - "Remote reboot capability: {{ lifecycle_remote_reboot_capable }}"
       - "Automatic reboot authorised: {{ automatic_reboot_allowed }}"
       - "Check mode: {{ ansible_check_mode }}"
-      - "Discovery increment only; no reboot execution implemented."
+      - "No automatic reboot execution implemented."
