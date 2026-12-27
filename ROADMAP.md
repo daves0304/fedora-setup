@@ -21,6 +21,7 @@ Local Ansible roles for base, security, desktop and accessibility. Existing SSH 
 
 - Bootstrap establishes a minimal local-only ansible-local account, with no SSH access; separate future privilege escalation policy and remote LDAP ansible service account; playbooks own ongoing configuration.
 - Configure sudo privileges per account; passwordless access explicitly selectable for individual administrators, ordinary users unprivileged by default.
+- Enforce the cross-cutting security requirement of least privilege in scope and time (see ARCHITECTURE.md): define and qualify explicit operation/resource boundaries, time-bounded elevation, expiry/revocation including failure and loss of orchestration, constrained recovery and auditable exceptions before accepting management privilege policy.
 - Separate the bootstrap operator, Ansible execution identity and workstation user.
 - Adapt existing roles to resolve the target user's identity and session independently of the executing account. Investigate configuration before graphical login.
 - Preserve administrative access during account management and verify bootstrap, passwordless execution and full regression before acceptance.
