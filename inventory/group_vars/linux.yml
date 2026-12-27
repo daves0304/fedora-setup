@@ -10,3 +10,6 @@ security_updates_automatic: true
 security_updates_frequency: daily
 routine_updates_automatic: true
 routine_updates_frequency: weekly
+
+# Local management identity; ansible is reserved for a future directory account.
+management_local_user: ansible-local

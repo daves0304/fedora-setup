@@ -1,0 +1,10 @@
+---
+- name: Prepare SSH policy for the local management identity
+  hosts: linux
+  gather_facts: true
+  pre_tasks:
+    - name: Verify mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+  roles:
+    - role: linux_management_ssh

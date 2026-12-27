@@ -1,0 +1,25 @@
+---
+- name: Inspect proposed management account effective SSH policy
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -T, -e, -C, "user={{ management_local_user }},{{ item.spec }}"]
+  loop: "{{ management_ssh_contexts }}"
+  loop_control:
+    label: "{{ item.label }}"
+  register: management_ssh_effective
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Inspect bootstrap operator effective SSH policy again
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -T, -e, -C, "user={{ ansible_facts['user_id'] }},{{ item.spec }}"]
+  loop: "{{ management_ssh_contexts }}"
+  loop_control:
+    label: "{{ item.label }}"
+  register: management_ssh_operator_after
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Validate proposed account policy and unchanged operator policy
+  ansible.builtin.import_tasks: validate.yml

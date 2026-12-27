@@ -1,0 +1,35 @@
+---
+- name: Require public-key-only management policy in each inspected context
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - item.rc == 0
+      - "'authenticationmethods publickey' in (item.stdout_lines | map('lower') | list)"
+      - "'pubkeyauthentication yes' in (item.stdout_lines | map('lower') | list)"
+      - "'passwordauthentication no' in (item.stdout_lines | map('lower') | list)"
+      - "'kbdinteractiveauthentication no' in (item.stdout_lines | map('lower') | list)"
+      - "'gssapiauthentication no' in (item.stdout_lines | map('lower') | list)"
+      - "'hostbasedauthentication no' in (item.stdout_lines | map('lower') | list)"
+      - "'authorizedkeysfile .ssh/authorized_keys' in (item.stdout_lines | map('lower') | list)"
+      - "'authorizedkeyscommand none' in (item.stdout_lines | map('lower') | list)"
+      - "'trustedusercakeys none' in (item.stdout_lines | map('lower') | list)"
+    fail_msg: Management SSH effective policy does not match required public-key-only policy.
+  loop: "{{ management_ssh_effective.results }}"
+  no_log: true
+
+- name: Require unchanged bootstrap operator effective SSH policy
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_ssh_effective.results | length == management_ssh_contexts | length
+      - management_ssh_operator_after.results | length == management_ssh_contexts | length
+      - management_ssh_operator_before.results | length == management_ssh_contexts | length
+      - management_ssh_operator_after.results | map(attribute='rc') | unique | list == [0]
+      - management_ssh_operator_before.results | map(attribute='rc') | unique | list == [0]
+      - management_ssh_operator_after.results | map(attribute='stdout') | list == management_ssh_operator_before.results | map(attribute='stdout') | list
+    fail_msg: Bootstrap operator SSH policy differs from before; do not apply the candidate.
+  no_log: true
+
+- name: Report validated effective SSH policy
+  ansible.builtin.debug:
+    msg: PASS - public-key-only management policy and unchanged bootstrap operator policy verified in all inspected contexts.
