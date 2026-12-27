@@ -16,6 +16,7 @@ This uses Python's standard unittest runner (including discovery, named assertio
 | test_rpm_preview_worker / SharedPreviewTests | Security/routine DNF command selection, assume-no, restricted repositories, qualification probe, invalid digest/source/mode refusal (mocked commands) | Maintenance tests 9b, 10c–d and standalone qualification regression |
 | test_rpm_preview_worker / InterruptionTests | Actual temporary child processes, SIGINT/SIGTERM/SIGHUP, escalation, orphan cleanup, lock held through group exit, normal/failure return and handler restoration | Maintenance test 10b |
 | test_rpm_preview_worker / RuntimeCacheTests | Helper import without unmanaged Python bytecode | Maintenance worker cache regression |
+| test_worker_provisioning | Read-only check, convergence, real flock contention and write ordering, partial deployment detection/repair, content tamper refusal, cache cleanup, changed runtime refusal | Maintenance test 11a and subsequent live contention/preview integration |
 
 `TESTING.md` records dated integration and physical test evidence, baseline commits and outstanding limitations. Automated assertion names are the reproducible implementation evidence; successful fixtures do not establish actual Fedora package signature enforcement, physical power behaviour, daemon containment, fresh-install correctness or release acceptance. Run relevant playbook syntax and check/apply/repeat tests separately. Dave determines acceptance.
 

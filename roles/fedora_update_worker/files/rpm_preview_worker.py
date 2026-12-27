@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,29 @@ RUNTIME = Path("/var/lib/fedora-setup/maintenance-worker")
 RUNTIME_FILES = ("rpm_preview_worker.py", "maintenance_state.py", "policy.json",
                  "rpm-preview.yml", "initialise.yml", "validate.yml", "preview_command.yml")
 JOBS = ("security", "routine")
+MANIFEST = "runtime-manifest.json"
+
+
+def validate_runtime_manifest(runtime):
+    manifest_path = runtime / MANIFEST
+    for name in (*RUNTIME_FILES, MANIFEST):
+        path = runtime / name
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_gid != os.getegid() or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1):
+            raise ValueError("unsafe maintenance runtime file: " + name)
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw)
+    if (not isinstance(manifest, dict) or set(manifest) != {"version", "sha256"}
+            or type(manifest["version"]) is not int or manifest["version"] != 1
+            or not isinstance(manifest["sha256"], dict)
+            or set(manifest["sha256"]) != set(RUNTIME_FILES)):
+        raise ValueError("invalid maintenance runtime manifest")
+    for name in RUNTIME_FILES:
+        if hashlib.sha256((runtime / name).read_bytes()).hexdigest() != manifest["sha256"][name]:
+            raise ValueError("maintenance runtime content mismatch: " + name)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def require_runtime():
@@ -27,11 +51,7 @@ def require_runtime():
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError("unsafe maintenance runtime directory")
-    for name in RUNTIME_FILES:
-        info = (RUNTIME / name).lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-            raise ValueError("unsafe maintenance runtime file: " + name)
+    return validate_runtime_manifest(RUNTIME)
 
 
 def evaluate_preview(state, job, policy, due_probe, power_probe, lock_factory, run_preview):
@@ -169,7 +189,11 @@ def run_supervised(argv, *, cwd=None, env=None, grace_seconds=5):
                 signal.signal(sig, handler)
 
 
-def run_installed_preview(job):
+def run_installed_preview(job, expected_manifest):
+    # Called only inside the shared maintenance lock. Refuse if provisioning
+    # changed any part of the runtime during initial eligibility checks.
+    if require_runtime() != expected_manifest:
+        raise ValueError("maintenance runtime changed before lock acquisition; retry")
     # No inherited Ansible/Python settings, no user checkout, no shell.
     env = {"PATH": "/usr/sbin:/usr/bin", "HOME": "/root", "USER": "root",
            "LOGNAME": "root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
@@ -196,12 +220,14 @@ def main():
     parser.add_argument("job", choices=JOBS)
     args = parser.parse_args()
     try:
-        require_runtime()
+        expected_manifest = require_runtime()
         # Isolated Python mode excludes the script directory; add only the
         # validated root-owned runtime directory.
         state = load_state_helper(RUNTIME)
         with (RUNTIME / "policy.json").open(encoding="utf-8") as stream:
             policy = json.load(stream)
+        if require_runtime() != expected_manifest:
+            raise ValueError("maintenance runtime changed during initial policy read; retry")
         job_policy = policy["maintenance_preview_jobs"][args.job]
         frequency = job_policy["frequency"]
         if frequency not in state.INTERVALS:
@@ -212,7 +238,8 @@ def main():
         result = evaluate_preview(
             state, args.job, eligible_policy,
             lambda: state.status(state.STATE_DIR, args.job, frequency, int(time.time()))["due"],
-            state.mains_power_state, state.shared_maintenance_lock, run_installed_preview)
+            state.mains_power_state, state.shared_maintenance_lock,
+            lambda job: run_installed_preview(job, expected_manifest))
         print(json.dumps(result))
     except PreviewInterrupted as exc:
         parser.exit(128 + exc.signum, f"RPM preview interrupted: {exc}; no success recorded\\n")
