@@ -73,11 +73,11 @@ class ManagementAccountTests(unittest.TestCase):
     def test_exact_previous_key_accepted_for_removal(self):
         self.validate("validate_migration_key.yml", {
             "management_public_key": PUBLIC,
-            "management_account_old_key": {"content": base64.b64encode((PUBLIC + "\\n").encode()).decode()}
+            "management_account_old_key": {"content": base64.b64encode((PUBLIC + "\n").encode()).decode()}
         })
 
     def test_unexpected_previous_key_refused_for_removal(self):
-        for existing in (PUBLIC + " changed", PUBLIC + "\\n" + PUBLIC):
+        for existing in (PUBLIC + " changed", PUBLIC + "\n" + PUBLIC):
             with self.subTest(existing=existing):
                 self.validate("validate_migration_key.yml", {
                     "management_public_key": PUBLIC,
