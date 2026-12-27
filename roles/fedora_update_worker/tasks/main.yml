@@ -1,0 +1,84 @@
+---
+- name: Inspect installed preview worker directory
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/fedora-setup/maintenance-worker
+    follow: false
+  register: maintenance_worker_runtime
+
+- name: Require safe existing preview worker directory
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not maintenance_worker_runtime.stat.exists or maintenance_worker_runtime.stat.isdir
+      - not maintenance_worker_runtime.stat.exists or maintenance_worker_runtime.stat.uid == 0
+      - not maintenance_worker_runtime.stat.exists or maintenance_worker_runtime.stat.gid == 0
+      - not maintenance_worker_runtime.stat.exists or maintenance_worker_runtime.stat.mode == '0700'
+    fail_msg: Unexpected preview worker directory; stop for investigation.
+
+- name: Create root-owned preview worker directory
+  become: true
+  ansible.builtin.file:
+    path: /var/lib/fedora-setup/maintenance-worker
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+    follow: false
+
+- name: Install root-owned preview worker and shared trust tasks
+  become: true
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/{{ item.src }}"
+    dest: "/var/lib/fedora-setup/maintenance-worker/{{ item.name }}"
+    owner: root
+    group: root
+    mode: '0600'
+    follow: false
+  loop:
+    - {src: roles/fedora_update_worker/files/rpm_preview_worker.py, name: rpm_preview_worker.py}
+    - {src: roles/fedora_update_worker/files/rpm-preview.yml, name: rpm-preview.yml}
+    - {src: roles/fedora_update_state/files/maintenance_state.py, name: maintenance_state.py}
+    - {src: roles/fedora_package_trust/tasks/initialise.yml, name: initialise.yml}
+    - {src: roles/fedora_package_trust/tasks/validate.yml, name: validate.yml}
+    - {src: roles/fedora_package_trust/tasks/preview_command.yml, name: preview_command.yml}
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode or maintenance_worker_runtime.stat.exists
+
+- name: Install root-owned resolved RPM preview policy
+  become: true
+  ansible.builtin.copy:
+    dest: /var/lib/fedora-setup/maintenance-worker/policy.json
+    owner: root
+    group: root
+    mode: '0600'
+    follow: false
+    content: >-
+      {{ {'ansible_python_interpreter': '/usr/bin/python3',
+          'maintenance_runtime_release': ansible_facts['distribution_major_version'] | int,
+          'fedora_target_release': fedora_target_release,
+          'package_signature_required': package_signature_required,
+          'maintenance_requires_ac': maintenance_requires_ac,
+          'maintenance_preview_jobs': {
+            'security': {'automatic': security_updates_automatic, 'frequency': security_updates_frequency},
+            'routine': {'automatic': routine_updates_automatic, 'frequency': routine_updates_frequency}},
+          'fedora_approved_repositories': fedora_approved_repositories,
+          'fedora_additional_approved_repositories': fedora_additional_approved_repositories | default([]),
+          'fedora_approved_signing_fingerprints': fedora_approved_signing_fingerprints,
+          'fedora_additional_approved_signing_fingerprints': fedora_additional_approved_signing_fingerprints | default([]),
+          'fedora_approved_key_sources': fedora_approved_key_sources,
+          'fedora_additional_approved_key_sources': fedora_additional_approved_key_sources | default({}),
+          'fedora_repository_fingerprints': fedora_repository_fingerprints,
+          'fedora_additional_repository_fingerprints': fedora_additional_repository_fingerprints | default({})} | to_nice_json }}
+  no_log: true
+  when: not ansible_check_mode or maintenance_worker_runtime.stat.exists
+
+- name: Report first-run check-mode limitation
+  ansible.builtin.debug:
+    msg: "CHECK: worker directory would be created; dependent files will be installed on normal execution."
+  when: ansible_check_mode and not maintenance_worker_runtime.stat.exists
+
+- name: Report preview-only worker boundary
+  ansible.builtin.debug:
+    msg: "RPM worker is provisioned only for explicit diagnostics; no timer or service invokes it. It can resolve and decline but cannot install or record success."

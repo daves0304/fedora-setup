@@ -1,0 +1,36 @@
+---
+- name: Resolve and decline RPM maintenance under the worker lock
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  tasks:
+    - name: Require installed same-release Fedora preview context
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - not ansible_check_mode
+          - ansible_facts['user_uid'] | int == 0
+          - ansible_facts['distribution'] == 'Fedora'
+          - ansible_facts['distribution_major_version'] | int == maintenance_runtime_release
+          - maintenance_runtime_release == fedora_target_release
+          - maintenance_preview_job in ['security', 'routine']
+          - maintenance_preview_jobs[maintenance_preview_job].automatic is sameas true
+        fail_msg: RPM preview context or current release does not match installed policy.
+
+    - ansible.builtin.import_tasks: initialise.yml
+    - ansible.builtin.import_tasks: validate.yml
+    - ansible.builtin.import_tasks: preview_command.yml
+      vars:
+        rpm_preview_mode: "{{ maintenance_preview_job }}"
+
+    - name: Require closed transaction gate after declined preview
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - fedora_package_operations_authorised is sameas false
+          - fedora_authorised_repositories | length == 0
+          - (trust_bound_keys.stdout | from_json).verified is sameas true
+
+    - name: Report preview result without authorisation
+      ansible.builtin.debug:
+        msg: "PASS: {{ maintenance_preview_job }} RPM preview resolved and verified without installation; no repository authorised and no maintenance success recorded."

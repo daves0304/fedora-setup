@@ -1,0 +1,40 @@
+---
+- name: Provision root-owned RPM preview worker without activation
+  hosts: fedora_workstation
+  gather_facts: true
+  tasks:
+    - name: Require valid same-release RPM maintenance policy
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - ansible_facts['distribution'] == 'Fedora'
+          - fedora_target_release is integer
+          - ansible_facts['distribution_major_version'] | int == fedora_target_release
+          - package_signature_required is sameas true
+          - security_updates_automatic is boolean
+          - routine_updates_automatic is boolean
+          - maintenance_requires_ac is boolean
+          - security_updates_frequency in ['daily', 'weekly']
+          - routine_updates_frequency in ['daily', 'weekly']
+
+    - name: Verify existing root-owned lifecycle state parent
+      become: true
+      ansible.builtin.stat:
+        path: /var/lib/fedora-setup
+        follow: false
+      register: maintenance_worker_parent
+
+    - name: Require previously provisioned lifecycle state parent
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - maintenance_worker_parent.stat.exists
+          - maintenance_worker_parent.stat.isdir
+          - maintenance_worker_parent.stat.uid == 0
+          - maintenance_worker_parent.stat.gid == 0
+          - maintenance_worker_parent.stat.mode == '0700'
+        fail_msg: Run maintenance.yml first; existing unsafe state requires investigation.
+
+    - name: Provision explicit preview-only worker
+      ansible.builtin.include_role:
+        name: fedora_update_worker
