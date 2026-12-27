@@ -27,6 +27,8 @@ Local Ansible roles for base, security, desktop and accessibility. Existing SSH 
 - Allow for future centralised identity (potentially LDAP). Avoid fixed UIDs, GIDs and home paths; resolve identities through operating-system name services. Keep the local administrative account independent of network identity availability.
 - LDAP implementation and selection of identity infrastructure are deferred.
 
+Sequencing decision (27 December 2026): implement and validate the dedicated ansible identity before the next fresh Fedora installation. Continue non-destructive maintenance containment and trust work on the existing development laptop. Fresh-install qualification, including the deferred isolated RPM signature-rejection investigation, remains outstanding and is not waived by this ordering.
+
 ## v0.5 — accessibility
 
 Orca laptop keyboard layout, natural Piper speech, speech rate and volume, Ptyxis profile font, magnification, contrast and accessible login.
