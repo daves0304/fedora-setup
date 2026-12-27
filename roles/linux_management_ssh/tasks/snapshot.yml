@@ -1,0 +1,19 @@
+---
+- name: Inspect existing bootstrap operator SSH policy
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -T, -e, -C, "user={{ ansible_facts['user_id'] }},{{ item.spec }}"]
+  loop: "{{ management_ssh_contexts }}"
+  loop_control:
+    label: "{{ item.label }}"
+  register: management_ssh_operator_before
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Require complete initial bootstrap operator inspection
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_ssh_operator_before.results | length == management_ssh_contexts | length
+      - management_ssh_operator_before.results | map(attribute='stdout') | reject('equalto', '') | list | length == management_ssh_contexts | length
+    fail_msg: Cannot establish current operator SSH policy; no configuration change attempted.

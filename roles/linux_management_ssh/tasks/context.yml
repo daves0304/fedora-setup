@@ -1,0 +1,21 @@
+---
+- name: Require distinct safe management and bootstrap operator identities
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_local_user == 'ansible-local'
+      - ansible_facts['user_id'] is match('^[a-z_][a-z0-9_.-]*$')
+      - ansible_facts['user_id'] not in ['root', management_local_user]
+    fail_msg: Run this initial SSH policy preparation as the existing bootstrap operator, not root or ansible-local.
+
+- name: Derive SSH inspection contexts
+  ansible.builtin.set_fact:
+    management_ssh_contexts:
+      - label: loopback
+        spec: host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22
+    management_ssh_session_fields: "{{ (ansible_facts['env']['SSH_CONNECTION'] | default('')).split() }}"
+
+- name: Include current SSH connection addresses when available
+  ansible.builtin.set_fact:
+    management_ssh_contexts: "{{ management_ssh_contexts + [{'label': 'current-session', 'spec': 'host=' ~ management_ssh_session_fields[0] ~ ',addr=' ~ management_ssh_session_fields[0] ~ ',laddr=' ~ management_ssh_session_fields[2] ~ ',lport=' ~ management_ssh_session_fields[3]}] }}"
+  when: management_ssh_session_fields | length == 4

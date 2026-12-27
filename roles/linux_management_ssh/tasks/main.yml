@@ -1,24 +1,6 @@
 ---
-- name: Require distinct safe management and bootstrap operator identities
-  ansible.builtin.assert:
-    quiet: true
-    that:
-      - management_local_user == 'ansible-local'
-      - ansible_facts['user_id'] is match('^[a-z_][a-z0-9_.-]*$')
-      - ansible_facts['user_id'] not in ['root', management_local_user]
-    fail_msg: Run this initial SSH policy preparation as the existing bootstrap operator, not root or ansible-local.
-
-- name: Derive SSH inspection contexts
-  ansible.builtin.set_fact:
-    management_ssh_contexts:
-      - label: loopback
-        spec: host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22
-    management_ssh_session_fields: "{{ (ansible_facts['env']['SSH_CONNECTION'] | default('')).split() }}"
-
-- name: Include current SSH connection addresses when available
-  ansible.builtin.set_fact:
-    management_ssh_contexts: "{{ management_ssh_contexts + [{'label': 'current-session', 'spec': 'host=' ~ management_ssh_session_fields[0] ~ ',addr=' ~ management_ssh_session_fields[0] ~ ',laddr=' ~ management_ssh_session_fields[2] ~ ',lport=' ~ management_ssh_session_fields[3]}] }}"
-  when: management_ssh_session_fields | length == 4
+- name: Determine operator and SSH inspection contexts
+  ansible.builtin.import_tasks: context.yml
 
 - name: Prepare account-specific SSH policy without creating an account
   become: true
@@ -35,24 +17,8 @@
       changed_when: false
       check_mode: false
 
-    - name: Inspect existing bootstrap operator SSH policy
-      ansible.builtin.command:
-        argv: [/usr/sbin/sshd, -T, -e, -C, "user={{ ansible_facts['user_id'] }},{{ item.spec }}"]
-      loop: "{{ management_ssh_contexts }}"
-      loop_control:
-        label: "{{ item.label }}"
-      register: management_ssh_operator_before
-      changed_when: false
-      check_mode: false
-      no_log: true
-
-    - name: Require complete initial bootstrap operator inspection
-      ansible.builtin.assert:
-        quiet: true
-        that:
-          - management_ssh_operator_before.results | length == management_ssh_contexts | length
-          - management_ssh_operator_before.results | map(attribute='stdout') | reject('equalto', '') | list | length == management_ssh_contexts | length
-        fail_msg: Cannot establish current operator SSH policy; no configuration change attempted.
+    - name: Snapshot existing operator effective policy
+      ansible.builtin.import_tasks: snapshot.yml
 
     - name: Apply and validate an isolated account-specific Match block
       block:

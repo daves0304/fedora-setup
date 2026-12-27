@@ -1,0 +1,23 @@
+---
+- name: Refuse identity provider collision or unavailable lookup
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_account_local.rc in [0, 2]
+      - management_account_nss.rc == management_account_local.rc
+      - management_account_nss.stdout == management_account_local.stdout
+    fail_msg: Local files and NSS identity disagree or lookup failed; do not create or modify a potentially directory-backed account.
+
+- name: Require a non-root local identity with a resolved absolute home
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_account_local.stdout_lines | length == 1
+      - management_account_local.stdout.split(':') | length == 7
+      - management_account_local.stdout.split(':')[0] == management_local_user
+      - management_account_local.stdout.split(':')[2] is match('^[1-9][0-9]*$')
+      - management_account_local.stdout.split(':')[3] is match('^[1-9][0-9]*$')
+      - management_account_local.stdout.split(':')[5] is match('^/[^/].*')
+      - management_account_local.stdout.split(':')[5] not in ['/', '/root']
+    fail_msg: Existing management identity has invalid UID, GID or home; refuse modification.
+  when: management_account_local.rc == 0

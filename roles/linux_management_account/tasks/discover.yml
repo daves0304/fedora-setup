@@ -1,0 +1,19 @@
+---
+- name: Query local files identity
+  ansible.builtin.command:
+    argv: [getent, -s, files, passwd, "{{ management_local_user }}"]
+  register: management_account_local
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Query effective NSS identity
+  ansible.builtin.command:
+    argv: [getent, passwd, "{{ management_local_user }}"]
+  register: management_account_nss
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require absent identity or same local and NSS identity
+  ansible.builtin.import_tasks: validate_identity.yml

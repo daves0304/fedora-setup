@@ -13,3 +13,6 @@ routine_updates_frequency: weekly
 
 # Local management identity; ansible is reserved for a future directory account.
 management_local_user: ansible-local
+
+# Grant only after the independent management login has been verified.
+management_local_sudo_authorized: false

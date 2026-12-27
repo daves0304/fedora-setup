@@ -1,0 +1,10 @@
+---
+- name: Validate selected public key format without logging material
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_public_key is string
+      - management_public_key is match('^ssh-ed25519 [A-Za-z0-9+/]+={0,2}( [^\\r\\n]+)?$')
+      - management_public_key.splitlines() | length == 1
+    fail_msg: Expected exactly one plain Ed25519 public key, not a private key, options or multiple keys.
+  no_log: true
