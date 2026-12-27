@@ -4,10 +4,13 @@ from contextlib import redirect_stdout
 import hashlib
 import io
 import json
+import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -64,6 +67,153 @@ class WorkerTests(unittest.TestCase):
             self.evaluate(callback)
         with state.shared_maintenance_lock(self.lock) as acquired:
             self.assertTrue(acquired)
+
+
+class InterruptionTests(unittest.TestCase):
+    """Use only throwaway Python children and a temporary real flock."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.lock = self.directory / "lock"
+        self.ready = self.directory / "ready"
+        self.stopping = self.directory / "stopping"
+
+    def wait_for(self, path, timeout=8):
+        deadline = time.monotonic() + timeout
+        while not path.exists() or not path.read_text().strip():
+            if time.monotonic() >= deadline:
+                self.fail("timed out waiting for " + path.name)
+            time.sleep(0.02)
+
+    def start_driver(self, child_code, grace):
+        driver_code = """
+import pathlib, sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+import maintenance_state as state
+import rpm_preview_worker as worker
+with state.shared_maintenance_lock(pathlib.Path(sys.argv[3])) as acquired:
+    assert acquired
+    try:
+        worker.run_supervised([sys.executable, '-c', sys.argv[4], sys.argv[5], sys.argv[6]],
+                              grace_seconds=float(sys.argv[7]))
+    except worker.PreviewInterrupted as exc:
+        sys.exit(128 + exc.signum)
+    except worker.PreviewProcessError:
+        sys.exit(2)
+"""
+        driver = subprocess.Popen([sys.executable, "-B", "-c", driver_code,
+            str(ROOT / "roles/fedora_update_state/files"),
+            str(ROOT / "roles/fedora_update_worker/files"), str(self.lock),
+            child_code, str(self.ready), str(self.stopping), str(grace)],
+            start_new_session=True)
+
+        def cleanup():
+            if driver.poll() is None:
+                if self.ready.exists():
+                    try:
+                        os.killpg(int(self.ready.read_text().strip()), signal.SIGKILL)
+                    except (ValueError, ProcessLookupError):
+                        pass
+                driver.kill()
+                driver.wait(timeout=5)
+        self.addCleanup(cleanup)
+        self.wait_for(self.ready)
+        return driver
+
+    def assert_lock_busy(self):
+        with state.shared_maintenance_lock(self.lock) as acquired:
+            self.assertFalse(acquired)
+
+    def assert_lock_free_and_group_gone(self):
+        self.assertFalse(worker.group_exists(int(self.ready.read_text())))
+        with state.shared_maintenance_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+
+    def test_normal_supervised_exit_restores_handlers(self):
+        watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        before = [signal.getsignal(sig) for sig in watched]
+        worker.run_supervised([sys.executable, '-c', 'pass'])
+        self.assertEqual([signal.getsignal(sig) for sig in watched], before)
+
+    def test_supervised_nonzero_exit_propagates(self):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            worker.run_supervised([sys.executable, '-c', 'raise SystemExit(7)'])
+        self.assertEqual(error.exception.returncode, 7)
+
+    def test_sigint_graceful_shutdown_retains_lock(self):
+        child = """
+import os, pathlib, signal, sys, time
+def stop(sig, frame):
+    pathlib.Path(sys.argv[2]).write_text('stopping')
+    ack = pathlib.Path(sys.argv[2] + '.ack')
+    deadline = time.monotonic() + 6
+    while not ack.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+while True:
+    time.sleep(0.1)
+"""
+        process = self.start_driver(child, 8)
+        self.assert_lock_busy()
+        process.send_signal(signal.SIGINT)
+        self.wait_for(self.stopping)
+        self.assert_lock_busy()
+        Path(str(self.stopping) + '.ack').touch()
+        self.assertEqual(process.wait(timeout=8), 128 + signal.SIGINT)
+        self.assert_lock_free_and_group_gone()
+
+    def test_sigterm_escalates_for_ignoring_descendants(self):
+        child = """
+import os, pathlib, signal, subprocess, sys, time
+def ignore(sig, frame):
+    pathlib.Path(sys.argv[2]).write_text('ignoring')
+signal.signal(signal.SIGTERM, ignore)
+subprocess.Popen([sys.executable, '-c',
+    'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'])
+time.sleep(0.2)
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+while True:
+    time.sleep(0.1)
+"""
+        process = self.start_driver(child, 2)
+        process.send_signal(signal.SIGTERM)
+        self.wait_for(self.stopping)
+        self.assert_lock_busy()
+        self.assertEqual(process.wait(timeout=8), 128 + signal.SIGTERM)
+        self.assert_lock_free_and_group_gone()
+
+    def test_sighup_and_repeated_interrupt(self):
+        child = """
+import os, pathlib, signal, sys, time
+def ignore(sig, frame):
+    pathlib.Path(sys.argv[2]).write_text('ignoring')
+signal.signal(signal.SIGTERM, ignore)
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+while True:
+    time.sleep(0.1)
+"""
+        process = self.start_driver(child, 30)
+        process.send_signal(signal.SIGHUP)
+        self.wait_for(self.stopping)
+        self.assert_lock_busy()
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=8), 128 + signal.SIGHUP)
+        self.assert_lock_free_and_group_gone()
+
+    def test_orphaned_group_members_are_drained_on_leader_exit(self):
+        child = """
+import os, pathlib, subprocess, sys, time
+subprocess.Popen([sys.executable, '-c',
+    'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'])
+time.sleep(0.2)
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+"""
+        process = self.start_driver(child, 0.3)
+        self.assertEqual(process.wait(timeout=8), 2)
+        self.assert_lock_free_and_group_gone()
 
 
 class SharedPreviewTests(unittest.TestCase):
