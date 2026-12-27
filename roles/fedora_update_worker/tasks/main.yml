@@ -74,6 +74,13 @@
   no_log: true
   when: not ansible_check_mode or maintenance_worker_runtime.stat.exists
 
+- name: Remove obsolete unmanaged worker bytecode cache
+  become: true
+  ansible.builtin.file:
+    path: /var/lib/fedora-setup/maintenance-worker/__pycache__
+    state: absent
+  when: not ansible_check_mode or maintenance_worker_runtime.stat.exists
+
 - name: Report first-run check-mode limitation
   ansible.builtin.debug:
     msg: "CHECK: worker directory would be created; dependent files will be installed on normal execution."

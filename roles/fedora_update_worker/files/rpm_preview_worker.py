@@ -182,6 +182,15 @@ def run_installed_preview(job):
         cwd=RUNTIME, env=env)
 
 
+def load_state_helper(runtime):
+    # The installed runtime contains source, not managed Python caches.
+    # Provisioning removes any bytecode left by older workers.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(runtime))
+    import maintenance_state as state
+    return state
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", choices=JOBS)
@@ -190,8 +199,7 @@ def main():
         require_runtime()
         # Isolated Python mode excludes the script directory; add only the
         # validated root-owned runtime directory.
-        sys.path.insert(0, str(RUNTIME))
-        import maintenance_state as state
+        state = load_state_helper(RUNTIME)
         with (RUNTIME / "policy.json").open(encoding="utf-8") as stream:
             policy = json.load(stream)
         job_policy = policy["maintenance_preview_jobs"][args.job]

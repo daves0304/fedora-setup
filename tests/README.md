@@ -1,0 +1,22 @@
+# Automated tests and engineering evidence
+
+Run all discoverable automated Python tests from the repository root:
+
+    python3 -B -m unittest discover -s tests -v
+
+This uses Python's standard unittest runner (including discovery, named assertions, failure tracebacks and nonzero exit status). No pytest installation is required. PyYAML is used by the preview-command fixture and is already an Ansible prerequisite on the managed development platform. All fixtures use temporary files/processes or mocked package commands; do not run this suite with sudo.
+
+## Coverage map
+
+| Test module / class | Assertions covered | Workstation evidence relationship |
+| --- | --- | --- |
+| test_maintenance_state / MaintenanceStateTests | Immediate due state, daily/weekly exact boundaries, independent success history, read-only retries, atomic replacement, corruption, ownership/mode, clock validation | Maintenance tests 7a–b |
+| test_maintenance_state / EligibilityTests | Policy/due/power ordering, unknown power deferral, real flock contention and release, util-linux interoperability, under-lock rechecks | Maintenance tests 8a–c |
+| test_rpm_preview_worker / WorkerTests | Lock retained during preview, busy/disabled deferral, error releases lock, closed gate | Maintenance tests 10c–e |
+| test_rpm_preview_worker / SharedPreviewTests | Security/routine DNF command selection, assume-no, restricted repositories, qualification probe, invalid digest/source/mode refusal (mocked commands) | Maintenance tests 9b, 10c–d and standalone qualification regression |
+| test_rpm_preview_worker / InterruptionTests | Actual temporary child processes, SIGINT/SIGTERM/SIGHUP, escalation, orphan cleanup, lock held through group exit, normal/failure return and handler restoration | Maintenance test 10b |
+| test_rpm_preview_worker / RuntimeCacheTests | Helper import without unmanaged Python bytecode | Maintenance worker cache regression |
+
+`TESTING.md` records dated integration and physical test evidence, baseline commits and outstanding limitations. Automated assertion names are the reproducible implementation evidence; successful fixtures do not establish actual Fedora package signature enforcement, physical power behaviour, daemon containment, fresh-install correctness or release acceptance. Run relevant playbook syntax and check/apply/repeat tests separately. Dave determines acceptance.
+
+This is an initial coverage map, not a formal requirement-to-test traceability matrix. Future qualification should allocate stable requirement/assertion IDs, map each to automated and manual verification, and retain machine-readable results (e.g. JUnit XML when a runner/reporting format is agreed). Do not count a skipped test as a pass.

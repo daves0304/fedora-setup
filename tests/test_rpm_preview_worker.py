@@ -69,6 +69,27 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(acquired)
 
 
+class RuntimeCacheTests(unittest.TestCase):
+    def test_runtime_helper_import_does_not_create_bytecode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            source = ROOT / "roles/fedora_update_state/files/maintenance_state.py"
+            (runtime / source.name).write_bytes(source.read_bytes())
+            worker_source = ROOT / "roles/fedora_update_worker/files/rpm_preview_worker.py"
+            driver = """
+import pathlib, runpy, sys
+# Deliberately omit -B: the worker must inhibit its own cache creation.
+namespace = runpy.run_path(sys.argv[1])
+module = namespace['load_state_helper'](pathlib.Path(sys.argv[2]))
+assert sys.dont_write_bytecode
+assert pathlib.Path(module.__file__).parent == pathlib.Path(sys.argv[2])
+"""
+            # -I prevents inherited Python options from making this a false pass.
+            subprocess.run([sys.executable, "-I", "-c", driver,
+                            str(worker_source), str(runtime)], check=True)
+            self.assertEqual([p.name for p in runtime.iterdir()], ["maintenance_state.py"])
+
+
 class InterruptionTests(unittest.TestCase):
     """Use only throwaway Python children and a temporary real flock."""
     def setUp(self):
