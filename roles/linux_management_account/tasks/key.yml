@@ -47,13 +47,8 @@
   failed_when: false
   no_log: true
 
-- name: Refuse unexpected pre-existing sudo authority
-  ansible.builtin.assert:
-    quiet: true
-    that:
-      - management_account_sudo.rc == 1
-      - "'not allowed to run sudo' in ((management_account_sudo.stdout ~ management_account_sudo.stderr) | lower)"
-    fail_msg: Management account sudo is not demonstrably denied; investigate before enabling key access.
+- name: Validate demonstrable sudo denial
+  ansible.builtin.import_tasks: validate_sudo_denial.yml
 
 - name: Inspect resolved management home without following links
   ansible.builtin.stat:

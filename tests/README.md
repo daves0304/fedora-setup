@@ -28,7 +28,7 @@ The Vault crypto fixture requires the system Ansible Python package; no actual u
 
 | test_management_ssh_policy / ManagementSSHTests | Actual Ansible assertions: case-insensitive key-only effective policy, password/alternate key-source refusal, operator policy unchanged, missing context refusal | Management identity test M1 |
 
-| test_management_account / ManagementAccountTests | Actual Ansible synthetic input and NSS assertions; absence/local identity, provider collision/mismatch, UID zero refusal, plain key vs private or multiple keys | Management account M2 |
+| test_management_account / ManagementAccountTests | Actual Ansible synthetic input and NSS assertions; absence/local identity, provider collision/mismatch, UID zero refusal, plain key vs private or multiple keys, exact sudo denial with rc0/1 and refusal for unexpected listing/exit/identity | Management account M2 |
 
 `TESTING.md` records dated integration and physical test evidence, baseline commits and outstanding limitations. Automated assertion names are the reproducible implementation evidence; successful fixtures do not establish actual Fedora package signature enforcement, physical power behaviour, daemon containment, fresh-install correctness or release acceptance. Run relevant playbook syntax and check/apply/repeat tests separately. Dave determines acceptance.
 

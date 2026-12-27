@@ -69,6 +69,35 @@ class ManagementAccountTests(unittest.TestCase):
         self.validate("validate_key.yml", {"management_public_key": PUBLIC + "\n" + PUBLIC},
                       "Validate selected public key format")
 
+    def sudo_denial(self, rc, stdout, stderr="", failure=None):
+        self.validate("validate_sudo_denial.yml",
+                      {"management_local_user": "ansible-local",
+                       "management_account_sudo": {"rc": rc, "stdout_lines": stdout.splitlines(),
+                                                   "stderr_lines": stderr.splitlines()}}, failure)
+
+    def test_sudo_denial_zero_exit(self):
+        self.sudo_denial(0, "User ansible-local is not allowed to run sudo on fedora.")
+
+    def test_sudo_denial_one_exit_stderr(self):
+        self.sudo_denial(1, "", "User ansible-local is not allowed to run sudo on fedora.example.")
+
+    def test_sudo_success_listing_rejected(self):
+        self.sudo_denial(0, "User ansible-local may run the following commands:\n(ALL) NOPASSWD: ALL",
+                         failure="Refuse unexpected pre-existing sudo authority")
+
+    def test_sudo_denial_with_extra_lines_rejected(self):
+        self.sudo_denial(0, "User ansible-local is not allowed to run sudo on fedora.\n(ALL) NOPASSWD: ALL",
+                         failure="Refuse unexpected pre-existing sudo authority")
+
+    def test_sudo_empty_or_wrong_user_rejected(self):
+        for text in ("", "User dave is not allowed to run sudo on fedora."):
+            with self.subTest(text=text):
+                self.sudo_denial(0, text, failure="Refuse unexpected pre-existing sudo authority")
+
+    def test_sudo_unexpected_exit_rejected(self):
+        self.sudo_denial(2, "User ansible-local is not allowed to run sudo on fedora.",
+                         failure="Refuse unexpected pre-existing sudo authority")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,21 @@
+---
+- name: Collect sudo listing lines without exposing raw policy
+  ansible.builtin.set_fact:
+    management_account_sudo_lines: "{{ ((management_account_sudo.stdout_lines | default([])) + (management_account_sudo.stderr_lines | default([]))) | map('trim') | reject('equalto', '') | list }}"
+  no_log: true
+
+- name: Reduce sudo listing to explicit denial status
+  ansible.builtin.set_fact:
+    management_account_sudo_denied: >-
+      {{ management_account_sudo.rc in [0, 1]
+         and management_account_sudo_lines | length == 1
+         and ((management_account_sudo_lines | first | default(''))
+              is match('^User ' ~ (management_local_user | regex_escape) ~ ' is not allowed to run sudo on [A-Za-z0-9._-]+[.]$')) }}
+  no_log: true
+
+- name: Refuse unexpected pre-existing sudo authority
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_account_sudo_denied is sameas true
+    fail_msg: Management account sudo is not demonstrably denied; investigate before enabling key access.
