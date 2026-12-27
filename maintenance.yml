@@ -3,6 +3,14 @@
   hosts: fedora_workstation
   gather_facts: true
   tasks:
+    - name: Initialise closed maintenance transaction authorisation
+      ansible.builtin.set_fact:
+        fedora_package_operations_authorised: false
+        fedora_authorised_repositories: []
+        fedora_verified_repository_candidates: []
+        maintenance_rpm_preflight_completed: false
+        maintenance_eligibility_diagnostics: []
+
     - name: Validate maintenance policy types and supported frequencies
       ansible.builtin.assert:
         quiet: true
@@ -71,3 +79,32 @@
     - name: Inspect persistent maintenance due state
       ansible.builtin.include_role:
         name: fedora_update_state
+
+    - name: Determine RPM jobs reaching the diagnostic trust boundary
+      ansible.builtin.set_fact:
+        maintenance_rpm_trust_candidates: "{{ maintenance_eligibility_diagnostics | selectattr('job', 'in', ['security', 'routine']) | selectattr('reason', 'equalto', 'package_trust_incomplete') | map(attribute='job') | list }}"
+
+    - name: Inspect RPM package trust for due eligible same-release jobs
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: maintenance_preflight.yml
+      when:
+        - not ansible_check_mode
+        - ansible_facts['distribution_major_version'] | int == fedora_target_release
+        - maintenance_rpm_trust_candidates | length > 0
+
+    - name: Confirm maintenance execution remains blocked
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - fedora_package_operations_authorised is sameas false
+          - fedora_authorised_repositories | length == 0
+        fail_msg: Unexpected maintenance transaction authorisation; abort.
+
+    - name: Report independent maintenance trust boundaries
+      ansible.builtin.debug:
+        msg:
+          - "RPM preflight: {{ 'completed (informational only)' if maintenance_rpm_preflight_completed else 'not evaluated (check mode, release mismatch, or no eligible due RPM jobs)' }}"
+          - "RPM package operations: BLOCKED; no authorised repositories."
+          - "Flatpak operations: BLOCKED; separate publisher/remote trust validation not implemented."
+          - "No package transaction, success record or timer activation authorised."

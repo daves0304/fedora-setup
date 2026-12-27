@@ -1,0 +1,29 @@
+---
+# This entry point is informational only. It does not enforce configuration,
+# resolve a transaction, import a key, grant authorisation or retain a lock.
+- name: Initialise closed maintenance package trust policy
+  ansible.builtin.import_tasks: initialise.yml
+
+- name: Validate effective RPM policy and publisher trust candidates
+  ansible.builtin.import_tasks: validate.yml
+
+- name: Confirm maintenance preflight did not authorise package execution
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+      - "'localpkg_gpgcheck = 1' in trust_main.stdout_lines"
+      - trust_restricted_ids | sort == fedora_verified_repository_candidates | sort
+    fail_msg: RPM maintenance preflight safety boundary failed.
+
+- name: Record informational RPM preflight completion only
+  ansible.builtin.set_fact:
+    maintenance_rpm_preflight_completed: true
+
+- name: Report RPM maintenance preflight boundary
+  ansible.builtin.debug:
+    msg:
+      - "PASS: effective RPM signature policy, installed key identities, publisher candidates and candidate-only repository restriction validated."
+      - "Verified publisher candidates: {{ fedora_verified_repository_candidates | sort | join(', ') }}"
+      - "BLOCKED: no repositories authorised for transactions; exact transaction key binding and signature enforcement still require verification under the transaction lock."

@@ -52,6 +52,11 @@
   changed_when: false
   register: maintenance_eligibility_results
 
+- name: Collect safe maintenance eligibility diagnostics for this play
+  ansible.builtin.set_fact:
+    maintenance_eligibility_diagnostics: "{{ maintenance_eligibility_results.results | map(attribute='stdout') | map('from_json') | list }}"
+  when: not ansible_check_mode
+
 - name: Report maintenance eligibility diagnostic
   ansible.builtin.debug:
     msg: "{{ item.stdout | from_json }}"

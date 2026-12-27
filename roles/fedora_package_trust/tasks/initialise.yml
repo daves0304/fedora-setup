@@ -1,0 +1,17 @@
+---
+- name: Initialise package operation gate closed
+  ansible.builtin.set_fact:
+    fedora_package_operations_authorised: false
+    fedora_verified_repository_candidates: []
+    fedora_authorised_repositories: []
+
+- name: Require Fedora
+  ansible.builtin.assert:
+    quiet: true
+    that: ansible_facts['distribution'] == 'Fedora'
+
+- name: Require mandatory package signature policy
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - package_signature_required is sameas true
