@@ -31,6 +31,17 @@ Use the separate [fedora-bootstrap repository](https://github.com/daves0304/fedo
 
 Synchronise an existing clean checkout with `git pull --ff-only`.
 
+
+## Controller SSH key backup (development)
+
+Run `scripts/backup_ssh_keys.py` as the controller operator, never with sudo. Create a separate controller management key if not already present (e.g. `ssh-keygen -t ed25519 -f ~/.ssh/ansible-management-ed25519 -C dave-ansible-management`). Identify Dave's actual existing key basename(s) using only filenames (`ls -1 ~/.ssh/*.pub`). Example with Dave's key named `id_ed25519` and a Mac-reachable Fedora address (substitute actual values):
+
+    /usr/bin/python3 -I -B scripts/backup_ssh_keys.py backup --dave-key id_ed25519 --host fedora.local
+
+Repeat `--dave-key` for additional personal key pairs; `--management-key` selects a different management key basename if needed. Both the private and matching-named `.pub` file must exist. The script prompts for a new Vault passphrase and repeats until confirmed without echo. It selects only explicitly named keys; reads them under the operator's `.ssh`, validates file ownership/modes, creates a tar archive in memory and calls the system ansible-core Vault library (internal API, covered by a round-trip fixture). It verifies decryption byte-for-byte before publishing a new owner-only encrypted archive under `~/.ssh/fedora-setup-backups/`, outside Git. It prints a Mac-side SCP one-liner and SHA-256 for comparison; it does not initiate a transfer. Verify the Fedora SSH host identity independently. Keep the Vault passphrase separately from the backup and never paste it or private-key contents into chat or Git. No plaintext archive or password file is created; process memory/swap and a compromised controller remain outside this guarantee.
+
+To verify a copied-back vault without extracting any keys, run `/usr/bin/python3 -I -B scripts/backup_ssh_keys.py verify /path/to/ssh-keys-....tar.vault` (the copy must be owned by you, mode 0600). Confirm the same encrypted SHA-256 after transfer and exercise recovery before wiping the workstation. Full key restoration and authentication testing remain separate qualification steps; this is not an unattended restore mechanism. The management private key is never sent to a managed `ansible-local` account; only its public key is provisioned there. No secrets or vault artifacts are committed to either repository.
+
 ## Starting or recovering an AI engineering session
 
 Copy the following block into a new AI conversation with GitHub access. See [AI entry point](AGENTS.md) and [current engineering status](STATUS.md).

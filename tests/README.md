@@ -22,6 +22,10 @@ This uses Python's standard unittest runner (including discovery, named assertio
 
 The SELinux fixtures require ansible-playbook on PATH and run only assertion tasks on localhost without sudo or live policy changes. They are skipped if Ansible is unavailable; skipped fixtures are not passes.
 
+| test_backup_ssh_keys / BackupTests | Synthetic key selection, unsafe path/permissions refusal, passphrase confirmation and retry, archive validation, private atomic publication/no overwrite, copy command, real Vault round-trip/wrong-password/tampering refusal | Controller backup test B1 |
+
+The Vault crypto fixture requires the system Ansible Python package; no actual user keys or secrets are used in the suite. A skipped fixture is not a pass.
+
 `TESTING.md` records dated integration and physical test evidence, baseline commits and outstanding limitations. Automated assertion names are the reproducible implementation evidence; successful fixtures do not establish actual Fedora package signature enforcement, physical power behaviour, daemon containment, fresh-install correctness or release acceptance. Run relevant playbook syntax and check/apply/repeat tests separately. Dave determines acceptance.
 
 This is an initial coverage map, not a formal requirement-to-test traceability matrix. Future qualification should allocate stable requirement/assertion IDs, map each to automated and manual verification, and retain machine-readable results (e.g. JUnit XML when a runner/reporting format is agreed). Do not count a skipped test as a pass.
