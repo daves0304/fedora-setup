@@ -30,13 +30,14 @@
             marker: "# {mark} FEDORA-SETUP LOCAL MANAGEMENT SSH"
             block: |
               Match User {{ management_local_user }}
+                  DenyUsers {{ management_local_user }}
                   AuthenticationMethods publickey
                   PubkeyAuthentication yes
                   PasswordAuthentication no
                   KbdInteractiveAuthentication no
                   GSSAPIAuthentication no
                   HostbasedAuthentication no
-                  AuthorizedKeysFile .ssh/authorized_keys
+                  AuthorizedKeysFile none
                   AuthorizedKeysCommand none
                   TrustedUserCAKeys none
             backup: true
@@ -58,7 +59,7 @@
 
         - name: Report SSH policy preparation
           ansible.builtin.debug:
-            msg: "{{ 'CHECK: account-specific SSH block would change; full candidate validation is deferred to apply.' if ansible_check_mode and management_ssh_change.changed else 'PASS: management account requires public key only; bootstrap operator effective policy unchanged in inspected contexts.' }}"
+            msg: "{{ 'CHECK: account-specific SSH block would change; full candidate validation is deferred to apply.' if ansible_check_mode and management_ssh_change.changed else 'PASS: management account denied SSH access; bootstrap operator effective policy unchanged in inspected contexts.' }}"
 
       rescue:
         - name: Restore previous SSH configuration if a backup was created

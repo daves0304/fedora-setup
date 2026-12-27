@@ -1,0 +1,36 @@
+---
+- name: Require explicit previous controller public key input for migration
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_public_key_file is defined
+      - management_public_key_file is string
+      - management_public_key_file is match('^/[^\\r\\n]+[.]pub$')
+    fail_msg: Supply the previously enrolled controller .pub path to approve removal of its exact matching key.
+
+- name: Read only the specified controller public key
+  ansible.builtin.set_fact:
+    management_public_key: "{{ lookup('ansible.builtin.file', management_public_key_file) | trim }}"
+  no_log: true
+
+- name: Require exactly one plain Ed25519 public key
+  ansible.builtin.import_tasks: validate_key.yml
+
+- name: Inspect the exact selected public key with ssh-keygen on the controller
+  delegate_to: localhost
+  become: false
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -f, /dev/stdin]
+    stdin: "{{ management_public_key }}"
+  register: management_public_key_check
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Require valid Ed25519 key material
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - management_public_key_check.rc == 0
+      - "'(ED25519)' in management_public_key_check.stdout"
+    fail_msg: Selected controller key is not a valid Ed25519 public key.

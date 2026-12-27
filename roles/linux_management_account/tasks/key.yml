@@ -7,7 +7,7 @@
     quiet: true
     that:
       - management_account_local.rc == 0
-    fail_msg: Management identity is not yet present; no key installed.
+    fail_msg: Management identity is not yet present; no credential changes applied.
 
 - name: Resolve UID GID and home from NSS, not fixed numeric IDs
   ansible.builtin.set_fact:
@@ -28,7 +28,7 @@
     quiet: true
     that:
       - management_account_shadow.stdout.split(':')[1] is match('^[!*]')
-    fail_msg: Management account password is not locked; no public key installed.
+    fail_msg: Management account password is not locked; no credential changes applied.
   no_log: true
 
 - name: Recheck SSH policy now that the actual identity exists
@@ -36,7 +36,7 @@
     name: linux_management_ssh
     tasks_from: inspect.yml
 
-- name: Query effective management sudo privileges before publishing key
+- name: Query effective management sudo privileges before removing previous key
   ansible.builtin.command:
     argv: [sudo, -n, -l, -U, "{{ management_local_user }}"]
   environment:
@@ -65,7 +65,7 @@
       - not management_account_home_stat.stat.islnk | default(false)
       - management_account_home_stat.stat.uid == management_account_uid | int
       - management_account_home_stat.stat.gid == management_account_gid | int
-    fail_msg: Unsafe management home; no SSH key installed.
+    fail_msg: Unsafe management home; no credential changes applied.
 
 - name: Inspect existing SSH directory without following links
   ansible.builtin.stat:
@@ -102,6 +102,10 @@
     fail_msg: Unsafe management authorized_keys.
   when: management_account_keys.stat.exists
 
+- name: Validate explicit previous controller public key before migration
+  ansible.builtin.include_tasks: migration_key.yml
+  when: management_account_keys.stat.exists
+
 - name: Read existing management authorized key if present
   ansible.builtin.slurp:
     src: "{{ management_account_home }}/.ssh/authorized_keys"
@@ -109,13 +113,8 @@
   no_log: true
   when: management_account_keys.stat.exists
 
-- name: Refuse implicit replacement of an existing different key set
-  ansible.builtin.assert:
-    quiet: true
-    that:
-      - (management_account_old_key.content | b64decode | trim) == management_public_key
-    fail_msg: Existing authorized key material differs; agree an explicit key migration before replacement.
-  no_log: true
+- name: Require exact match before credential removal
+  ansible.builtin.include_tasks: validate_migration_key.yml
   when: management_account_keys.stat.exists
 
 - name: Protect management home
@@ -127,29 +126,23 @@
     mode: '0700'
     follow: false
 
-- name: Create protected management SSH directory
+- name: Remove only the exact previously enrolled authorized key file
   ansible.builtin.file:
-    path: "{{ management_account_home }}/.ssh"
-    state: directory
-    owner: "{{ management_local_user }}"
-    group: "{{ management_account_gid }}"
-    mode: '0700'
-    follow: false
+    path: "{{ management_account_home }}/.ssh/authorized_keys"
+    state: absent
+  when: management_account_keys.stat.exists
 
-- name: Install selected controller public key only
-  ansible.builtin.copy:
-    content: "{{ management_public_key }}\n"
-    dest: "{{ management_account_home }}/.ssh/authorized_keys"
-    owner: "{{ management_local_user }}"
-    group: "{{ management_account_gid }}"
-    mode: '0600'
+- name: Verify authorized_keys absent after apply
+  ansible.builtin.stat:
+    path: "{{ management_account_home }}/.ssh/authorized_keys"
     follow: false
-  no_log: true
-  diff: false
-  when: not ansible_check_mode or management_account_ssh_dir.stat.exists
+  register: management_account_keys_after
+  when: not ansible_check_mode
 
-- name: Predict authorized key file in missing directory
-  ansible.builtin.debug:
-    msg: CHECK - would install management public key after SSH directory creation.
-  changed_when: true
-  when: ansible_check_mode and not management_account_ssh_dir.stat.exists
+- name: Require no local authorized_keys file after apply
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not management_account_keys_after.stat.exists
+    fail_msg: The local-only account still has an authorized_keys path.
+  when: not ansible_check_mode

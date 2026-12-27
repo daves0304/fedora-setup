@@ -1,4 +1,5 @@
 """Exercise account input and NSS assertions with synthetic Ansible data."""
+import base64
 import os
 from pathlib import Path
 import shutil
@@ -68,6 +69,20 @@ class ManagementAccountTests(unittest.TestCase):
     def test_multiple_key_lines_refused(self):
         self.validate("validate_key.yml", {"management_public_key": PUBLIC + "\n" + PUBLIC},
                       "Validate selected public key format")
+
+    def test_exact_previous_key_accepted_for_removal(self):
+        self.validate("validate_migration_key.yml", {
+            "management_public_key": PUBLIC,
+            "management_account_old_key": {"content": base64.b64encode((PUBLIC + "\\n").encode()).decode()}
+        })
+
+    def test_unexpected_previous_key_refused_for_removal(self):
+        for existing in (PUBLIC + " changed", PUBLIC + "\\n" + PUBLIC):
+            with self.subTest(existing=existing):
+                self.validate("validate_migration_key.yml", {
+                    "management_public_key": PUBLIC,
+                    "management_account_old_key": {"content": base64.b64encode(existing.encode()).decode()}
+                }, "Refuse removal of an unexpected existing key set")
 
     def sudo_denial(self, rc, stdout, stderr="", failure=None):
         self.validate("validate_sudo_denial.yml",

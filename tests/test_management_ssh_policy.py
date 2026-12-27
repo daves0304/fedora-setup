@@ -11,10 +11,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATE = ROOT / "roles/linux_management_ssh/tasks/validate.yml"
 ANSIBLE = shutil.which("ansible-playbook")
-GOOD = ["AuthenticationMethods publickey", "PubkeyAuthentication yes",
+GOOD = ["DenyUsers ansible-local", "AuthenticationMethods publickey", "PubkeyAuthentication yes",
         "PasswordAuthentication no", "KbdInteractiveAuthentication no",
         "GSSAPIAuthentication no", "HostbasedAuthentication no",
-        "AuthorizedKeysFile .ssh/authorized_keys", "AuthorizedKeysCommand none",
+        "AuthorizedKeysFile none", "AuthorizedKeysCommand none",
         "TrustedUserCAKeys none"]
 OPERATOR = "PasswordAuthentication yes\nAuthenticationMethods any"
 
@@ -25,6 +25,7 @@ class ManagementSSHTests(unittest.TestCase):
                  count=1, failure=None, check=False):
         lines = GOOD if lines is None else lines
         variables = {
+            "management_local_user": "ansible-local",
             "management_ssh_contexts": [{"label": "loopback"}],
             "management_ssh_effective": {"results": [
                 {"rc": 0, "stdout_lines": lines}] * count},
@@ -45,22 +46,33 @@ class ManagementSSHTests(unittest.TestCase):
         output = result.stdout + result.stderr
         if failure is None:
             self.assertEqual(result.returncode, 0, output)
-            self.assertIn("PASS - public-key-only management policy", output)
+            self.assertIn("PASS - local-only management policy", output)
         else:
             self.assertEqual(result.returncode, 2, output)
             self.assertIn(failure, output)
-            self.assertNotIn("PASS - public-key-only management policy", output)
+            self.assertNotIn("PASS - local-only management policy", output)
 
     def test_valid_and_case_insensitive(self):
         self.validate(check=True)
 
     def test_password_allowed_refused(self):
         self.validate(lines=[line.replace("PasswordAuthentication no", "PasswordAuthentication yes")
-                             for line in GOOD], failure="Require public-key-only management policy")
+                             for line in GOOD], failure="Require denied management SSH access")
 
     def test_alternate_authorized_key_source_refused(self):
         self.validate(lines=[line.replace("AuthorizedKeysCommand none", "AuthorizedKeysCommand /some/helper")
-                             for line in GOOD], failure="Require public-key-only management policy")
+                             for line in GOOD], failure="Require denied management SSH access")
+
+    def test_missing_explicit_denial_refused(self):
+        self.validate(lines=GOOD[1:], failure="Require denied management SSH access")
+
+    def test_wrong_user_denial_refused(self):
+        self.validate(lines=["DenyUsers ANSIBLE-LOCAL"] + GOOD[1:],
+                      failure="Require denied management SSH access")
+
+    def test_key_file_enabled_refused(self):
+        self.validate(lines=[line.replace("AuthorizedKeysFile none", "AuthorizedKeysFile .ssh/authorized_keys")
+                             for line in GOOD], failure="Require denied management SSH access")
 
     def test_operator_policy_change_refused(self):
         self.validate(after="PasswordAuthentication no",

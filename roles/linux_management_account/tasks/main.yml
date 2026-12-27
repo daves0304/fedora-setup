@@ -4,42 +4,13 @@
     name: linux_management_ssh
     tasks_from: context.yml
 
-- name: Require explicit controller public key input
+- name: Require local-only initial provisioning with sudo authorization closed
   ansible.builtin.assert:
     quiet: true
     that:
-      - management_public_key_file is defined
-      - management_public_key_file is string
-      - management_public_key_file is match('^/[^\\r\\n]+[.]pub$')
+      - management_local_ssh_allowed is sameas false
       - management_local_sudo_authorized is sameas false
-    fail_msg: Supply an absolute controller .pub path; initial account provisioning requires sudo authorization closed.
-
-- name: Read only the specified controller public key
-  ansible.builtin.set_fact:
-    management_public_key: "{{ lookup('ansible.builtin.file', management_public_key_file) | trim }}"
-  no_log: true
-
-- name: Require exactly one plain Ed25519 public key
-  ansible.builtin.import_tasks: validate_key.yml
-
-- name: Inspect the exact selected public key with ssh-keygen on the controller
-  delegate_to: localhost
-  become: false
-  ansible.builtin.command:
-    argv: [ssh-keygen, -l, -f, /dev/stdin]
-    stdin: "{{ management_public_key }}"
-  register: management_public_key_check
-  changed_when: false
-  check_mode: false
-  no_log: true
-
-- name: Require valid Ed25519 key material
-  ansible.builtin.assert:
-    quiet: true
-    that:
-      - management_public_key_check.rc == 0
-      - "'(ED25519)' in management_public_key_check.stdout"
-    fail_msg: Selected controller key is not a valid Ed25519 public key.
+    fail_msg: Initial local-only account provisioning requires both SSH and sudo authorization closed.
 
 - name: Prepare management identity without sudo privileges
   become: true
@@ -85,15 +56,15 @@
       register: management_account_change
       no_log: true
 
-    - name: Validate identity and publish public key only after policy checks
+    - name: Validate local identity and remove previous public key only after policy checks
       ansible.builtin.include_tasks: key.yml
       when: not ansible_check_mode or management_account_preexisting
 
-    - name: Predict dependent key setup for new account
+    - name: Predict dependent local account setup
       ansible.builtin.debug:
-        msg: CHECK - management account would be created, then its resolved home and public key validated; no sudo grant.
+        msg: CHECK - management account would be created, then its resolved home and absence of authorized keys validated; no sudo grant.
       when: ansible_check_mode and not management_account_preexisting
 
     - name: Report management account boundary
       ansible.builtin.debug:
-        msg: "Management account provisioning: {{ 'check prediction only' if ansible_check_mode else 'password locked and selected public key installed' }}; no sudo authorization granted. Verify independent SSH login before next increment."
+        msg: "Management account provisioning: {{ 'check prediction only' if ansible_check_mode else 'password locked, SSH denied and authorized_keys absent' }}; no sudo authorization granted. Verify local sudo user transition and independent bootstrap operator SSH access before next increment."

@@ -1,0 +1,9 @@
+---
+- name: Refuse removal of an unexpected existing key set
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (management_account_old_key.content | b64decode | trim) == management_public_key
+    fail_msg: Existing authorized key material differs; agree an explicit key migration before removal.
+  no_log: true
+

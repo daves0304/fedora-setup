@@ -4,6 +4,7 @@
     quiet: true
     that:
       - management_local_user == 'ansible-local'
+      - management_local_ssh_allowed is sameas false
       - ansible_facts['user_id'] is match('^[a-z_][a-z0-9_.-]*$')
       - ansible_facts['user_id'] not in ['root', management_local_user]
     fail_msg: Run this initial SSH policy preparation as the existing bootstrap operator, not root or ansible-local.

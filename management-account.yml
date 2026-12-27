@@ -1,5 +1,5 @@
 ---
-- name: Provision local management account and public key without granting sudo
+- name: Provision local-only management account without granting sudo
   hosts: linux
   gather_facts: true
   pre_tasks:
