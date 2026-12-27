@@ -1,0 +1,6 @@
+---
+- name: Validate mandatory SELinux baseline for Linux hosts
+  hosts: linux
+  gather_facts: false
+  roles:
+    - role: linux_selinux

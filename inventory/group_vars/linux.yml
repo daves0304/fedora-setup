@@ -2,6 +2,9 @@
 trusted_subnet: 192.168.0.0/24
 package_signature_required: true
 
+# Mandatory baseline for every managed Linux host.
+selinux_required_mode: enforcing
+
 # Desired maintenance policy; execution is not yet enabled.
 security_updates_automatic: true
 security_updates_frequency: daily

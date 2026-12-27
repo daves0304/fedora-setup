@@ -18,3 +18,6 @@ fedora_repository_fingerprints:
   fedora-cisco-openh264: "{{ fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]) }}"
 
 fedora_target_release: 45
+
+# Fedora-specific SELinux policy; mode inherited from linux.
+selinux_required_policy: targeted

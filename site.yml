@@ -2,6 +2,11 @@
 - name: Configure accessible Fedora workstation
   hosts: fedora_workstation
   gather_facts: true
+  pre_tasks:
+    - name: Validate mandatory Linux SELinux baseline before configuration
+      ansible.builtin.import_role:
+        name: linux_selinux
+      tags: [always]
   roles:
     - role: base
       tags: [base]

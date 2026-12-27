@@ -1,0 +1,61 @@
+---
+- name: Require mandatory SELinux inventory policy
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - selinux_required_mode | default('') == 'enforcing'
+      - selinux_required_policy is not defined or (selinux_required_policy is string and selinux_required_policy | trim | length > 0)
+    fail_msg: SELinux inventory must require enforcing mode and any specified policy must be a non-empty name.
+
+- name: Require successful SELinux status inspection
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - linux_selinux_status.rc | default(-1) == 0
+      - linux_selinux_status.stdout is defined
+    fail_msg: SELinux status unavailable; investigate sestatus availability and platform support. No remediation attempted.
+
+- name: Validate SELinux enabled and enforcing now and persistently
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (linux_selinux_status.stdout | regex_findall(item.pattern)) == [item.expected]
+    fail_msg: "SELinux baseline mismatch: {{ item.label }}; expected '{{ item.expected }}', observed {{ linux_selinux_status.stdout | regex_findall(item.pattern) }}. Investigate before proceeding; no remediation attempted."
+  loop:
+    - label: SELinux status
+      pattern: '(?m)^SELinux status:[ \t]*([^ \t\r\n]+)[ \t]*$'
+      expected: enabled
+    - label: Current mode
+      pattern: '(?m)^Current mode:[ \t]*([^ \t\r\n]+)[ \t]*$'
+      expected: "{{ selinux_required_mode }}"
+    - label: Mode from config file
+      pattern: '(?m)^Mode from config file:[ \t]*([^ \t\r\n]+)[ \t]*$'
+      expected: "{{ selinux_required_mode }}"
+  loop_control:
+    label: "{{ item.label }}"
+
+- name: Read loaded SELinux policy name
+  ansible.builtin.set_fact:
+    linux_selinux_loaded_policy: "{{ linux_selinux_status.stdout | regex_findall(linux_selinux_policy_pattern) }}"
+  vars:
+    linux_selinux_policy_pattern: '(?m)^Loaded policy name:[ \t]*([^ \t\r\n]+)[ \t]*$'
+
+- name: Require a known loaded SELinux policy
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - linux_selinux_loaded_policy | length == 1
+      - linux_selinux_loaded_policy[0] | lower not in ['unknown', 'none', 'disabled']
+    fail_msg: SELinux loaded policy is missing, unknown or ambiguous; investigate before proceeding.
+
+- name: Validate distribution-specific SELinux policy
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - linux_selinux_loaded_policy == [selinux_required_policy]
+    fail_msg: "SELinux loaded policy mismatch: expected '{{ selinux_required_policy }}', observed {{ linux_selinux_loaded_policy }}. No remediation attempted."
+  when: selinux_required_policy is defined
+
+- name: Report verified SELinux baseline
+  ansible.builtin.debug:
+    msg: "PASS: SELinux enabled; current and configured mode enforcing; loaded policy {{ linux_selinux_loaded_policy[0] }}."

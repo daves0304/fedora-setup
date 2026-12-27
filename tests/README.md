@@ -18,6 +18,10 @@ This uses Python's standard unittest runner (including discovery, named assertio
 | test_rpm_preview_worker / RuntimeCacheTests | Helper import without unmanaged Python bytecode | Maintenance worker cache regression |
 | test_worker_provisioning | Read-only check, convergence, real flock contention and write ordering, partial deployment detection/repair, content tamper refusal, cache cleanup, changed runtime refusal | Maintenance test 11a and subsequent live contention/preview integration |
 
+| test_selinux_baseline / SELinuxBaselineTests | Actual Ansible validation tasks with synthetic status; positive enforcing and distribution policy, check mode, disabled/permissive, missing/incorrect/duplicate fields, unavailable status, unsafe inventory refusal | SELinux baseline test 12 |
+
+The SELinux fixtures require ansible-playbook on PATH and run only assertion tasks on localhost without sudo or live policy changes. They are skipped if Ansible is unavailable; skipped fixtures are not passes.
+
 `TESTING.md` records dated integration and physical test evidence, baseline commits and outstanding limitations. Automated assertion names are the reproducible implementation evidence; successful fixtures do not establish actual Fedora package signature enforcement, physical power behaviour, daemon containment, fresh-install correctness or release acceptance. Run relevant playbook syntax and check/apply/repeat tests separately. Dave determines acceptance.
 
 This is an initial coverage map, not a formal requirement-to-test traceability matrix. Future qualification should allocate stable requirement/assertion IDs, map each to automated and manual verification, and retain machine-readable results (e.g. JUnit XML when a runner/reporting format is agreed). Do not count a skipped test as a pass.
