@@ -1,0 +1,33 @@
+---
+- name: Discover package-provider prerequisites without authorising operations
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/provider_capabilities.py') }}"
+    stdin: "{{ {'distribution': ansible_facts['distribution'], 'architecture': ansible_facts['architecture'], 'interpreter': ansible_facts['python']['executable'], 'profile': fedora_provider_capability_profile, 'versions': fedora_provider_reviewed_versions[ansible_facts['distribution_major_version']] | default({}), 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']] | default([]), 'release_key_source': fedora_approved_key_sources['fedora'] | default('')} | to_json }}"
+  register: fedora_provider_capability_result
+  no_log: true
+  changed_when: false
+  check_mode: false
+
+- name: Report safe package-provider capability summary
+  ansible.builtin.debug:
+    msg: "{{ fedora_provider_capability_result.stdout | from_json }}"
+
+- name: Require reviewed capabilities before any planned package operations
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_provider_capability_result.stdout | from_json).ready is sameas true
+      - (fedora_provider_capability_result.stdout | from_json).authorization == 'closed'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+    fail_msg: "BLOCKED: provider prerequisites not established. Review reported blockers and use the separately qualified bootstrap path; no package operations authorised."
+
+- name: Report capability scope
+  ansible.builtin.debug:
+    msg: "PASS: candidate provider capability profile {{ fedora_provider_capability_profile }}; transaction behavior not qualified by this preflight; gate remains closed."

@@ -45,3 +45,8 @@ The Vault crypto fixture requires the system Ansible Python package; no actual u
 | test_build_policy / PackagePolicyTests | PKG-001: short and FQCN module forms, action/local_action, native command/argv and separate args, nested/alias tasks, exact approved role boundary, non-action message/read-only package facts, invalid YAML and recursive alias refusal | Build policy P1 |
 
 P1 is a static YAML-policy check; it does not prove arbitrary executable code is safe. No GitHub Actions or branch-protection enforcement is configured by this increment.
+
+| Test module / class | Assertions covered | Evidence |
+| --- | --- | --- |
+| test_provider_capabilities / CapabilityTests | Runtime tolerates missing optional qualification tools; qualification requires yum/native signing; missing native tools/bindings and incompatible callable surface; version/alias/platform/interpreter refusal; release key and installed key policy; empty key query stops before rpmkeys; strict version/fingerprint parsing, no remote release key inspection | Capability test C1; live runtime/qualification and minimal-host tests separate |
+

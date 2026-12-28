@@ -1,0 +1,26 @@
+---
+- name: Discover reviewed Fedora package-provider capabilities
+  hosts: fedora
+  gather_facts: true
+  vars:
+    fedora_provider_capability_profile: runtime
+  tasks:
+    - name: Initialise closed package operation gate
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: initialise.yml
+
+    - name: Require mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+
+    - name: Validate package-provider capability profile
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - fedora_provider_capability_profile in ['runtime', 'qualification']
+
+    - name: Inspect candidate provider capabilities
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: provider_capabilities.yml

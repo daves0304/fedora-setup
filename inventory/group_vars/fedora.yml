@@ -21,3 +21,11 @@ fedora_target_release: 45
 
 # Fedora-specific SELinux policy; mode inherited from linux.
 selinux_required_policy: targeted
+
+# Observed candidate-provider ABI baseline; review new versions/architectures
+# before extending this list. This is NOT a package version pin or a transaction grant.
+fedora_provider_reviewed_versions:
+  "45":
+    architectures: [x86_64]
+    dnf: ["5.4.10.0"]
+    rpm: ["6.1.0"]
