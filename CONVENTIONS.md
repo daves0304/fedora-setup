@@ -61,3 +61,11 @@ Use quiet successful assertions, compact loop items and concise summaries. Repor
 Reporting terminology: describe suppression of potentially sensitive configuration or log fields as redaction, not censorship. Ansible's built-in `censored due to no_log` message is upstream wording; retain no_log protection and use redaction in project documentation and authored reports.
 
 For accessible systemctl diagnostics, use --no-pager and --full to avoid interactive pagers and truncated lines. Prefer explicitly selected properties and concise readback.
+
+### Build policy gate
+
+Run `python3 -B scripts/test_build.py` from the checkout before deployment/acceptance; the static policy gate runs before automated tests and stops the build on any violation. Run `python3 -B scripts/check_build_policy.py` for policy-only feedback (no sudo). Keep policy rules version-controlled, with stable IDs, explicit approval boundaries and positive/negative tests. No blanket grandfathering of existing violations.
+
+PKG-001 confines explicit RPM package-management module calls and literal native package-management command invocations in YAML to the approved package-trust role. Package-consuming roles declare intent and use the reviewed trust-controlled interface instead. The path for any future installation role or collection move must be explicitly reviewed and updated in policy; do not enlarge the boundary simply to make tests pass.
+
+This is a static engineering guard, not a runtime security boundary. Dynamic Jinja-generated commands, arbitrary Python/scripts, executable templates, runtime plugins and code outside the scanned YAML require independent review and transaction enforcement. The gate scans tracked and nonignored untracked YAML in the working tree, including embedded YAML; it does not inspect ignored content or prove signer validity. Do not run package-changing site/base playbooks until the legacy direct call is migrated.

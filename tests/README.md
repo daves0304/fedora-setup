@@ -1,5 +1,11 @@
 # Automated tests and engineering evidence
 
+The build entry point is:
+
+    python3 -B scripts/test_build.py
+
+It runs the repository policy gate (PKG-001) before the unit suite and returns nonzero immediately on violations. Use `python3 -B scripts/check_build_policy.py` for policy alone. The direct unittest command below is for isolated development/regression diagnostics; it is not a passing build if the policy gate is red.
+
 Run all discoverable automated Python tests from the repository root:
 
     python3 -B -m unittest discover -s tests -v
@@ -33,3 +39,9 @@ The Vault crypto fixture requires the system Ansible Python package; no actual u
 `TESTING.md` records dated integration and physical test evidence, baseline commits and outstanding limitations. Automated assertion names are the reproducible implementation evidence; successful fixtures do not establish actual Fedora package signature enforcement, physical power behaviour, daemon containment, fresh-install correctness or release acceptance. Run relevant playbook syntax and check/apply/repeat tests separately. Dave determines acceptance.
 
 | test_isolated_rpm_probe / Checks | Strict RPM package-level verdict parsing (including partial/ambiguous output refusal), fingerprint listing, root refusal, explicit isolated backend and strict verification flags, primary vs subkey fingerprint, isolated native signing arguments, simulated unsigned/unapproved controls and temporary agent cleanup | Package trust tests 13d–h; live signature testing remains separate |\n\n| test_positive_transaction_probe / TransactionTests | Fixture validation, strict test-only native arguments, empty repo and vendor policy refusal, root requirement, lock fd inheritance, key list parsing, simulated complete positive sequence and repo-drift refusal, nine negative native controls, unexpected acceptance stops, cryptographic vs generic failure classification | Package trust tests 14b–c; live native transaction tests separate |\n\nThis is an initial coverage map, not a formal requirement-to-test traceability matrix. Future qualification should allocate stable requirement/assertion IDs, map each to automated and manual verification, and retain machine-readable results (e.g. JUnit XML when a runner/reporting format is agreed). Do not count a skipped test as a pass.
+
+| Test module / class | Assertions covered | Evidence |
+| --- | --- | --- |
+| test_build_policy / PackagePolicyTests | PKG-001: short and FQCN module forms, action/local_action, native command/argv and separate args, nested/alias tasks, exact approved role boundary, non-action message/read-only package facts, invalid YAML and recursive alias refusal | Build policy P1 |
+
+P1 is a static YAML-policy check; it does not prove arbitrary executable code is safe. No GitHub Actions or branch-protection enforcement is configured by this increment.

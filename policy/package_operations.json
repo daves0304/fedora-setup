@@ -1,0 +1,6 @@
+{
+  "rule_id": "PKG-001",
+  "approved_role_roots": ["roles/fedora_package_trust/"],
+  "restricted_modules": ["dnf", "dnf5", "yum", "package", "rpm_key", "yum_repository"],
+  "restricted_executables": ["dnf", "dnf5", "yum", "rpm", "rpmdb", "rpmkeys", "pkcon"]
+}

@@ -5,6 +5,8 @@ Accessible, reproducible Fedora GNOME workstation configuration. See [architectu
 Local roles only; no Galaxy, external collections or INI files.
 Run as the normal logged-in GNOME user, not root.
 
+**Development gate:** before applying configuration, run `python3 -B scripts/test_build.py`. The new package policy intentionally reports the existing base role's direct DNF call as a build failure until it is migrated. Do not use the package-changing base or full site commands below until the trusted installation path is qualified and this gate passes. The older bootstrap commands remain historical workflow guidance; bootstrap prerequisite trust is a separate boundary.
+
     sudo dnf install ansible-core
     ansible-playbook -i inventory/hosts.yml site.yml --tags base -K
     ansible-playbook -i inventory/hosts.yml site.yml --tags accessibility
