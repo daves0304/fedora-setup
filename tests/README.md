@@ -60,3 +60,5 @@ P1 is a static YAML-policy check; it does not prove arbitrary executable code is
 Explicit native experiment (not auto-run by unittest discovery): `/usr/bin/python3 -I -B tests/probe_module_witness.py` as a non-root user on Fedora. Synthetic local metadata only, no actual RPMs, host repos, transaction execution or authorization. Native result must be separately recorded in TESTING.md.
 
 P2 same-Base witness coverage (test_dependency_plan / PlanTests): reviewed exact installed provider build and rejection of drift/missing/other platform, strict native no-action predicate, unsupported opaque/nonempty cases, unknown count retained, same Base identity and lock ordering. Runtime module-witness experiment remains separate from mocked tests.
+
+P3 exact artifact coverage extends test_dependency_plan / PlanTests with repository-specific isolated keyring destination and digest binding, strict download targets/path limits, staged file size/hash/symlink refusal, publisher and negative empty-keyring verification plus signed header comparison, native downloader destination/object and cache-mode constraints. Native Fedora results remain separately recorded in TESTING.md.

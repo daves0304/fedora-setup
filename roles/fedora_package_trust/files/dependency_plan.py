@@ -247,7 +247,199 @@ def restrict_repos(base, repo_api, bindings):
     return callbacks
 
 
-def resolve(payload, bindings, result, *, module_witness_build=False):
+MAX_ARTIFACT_SIZE = 32 * 1024 * 1024
+MAX_ARTIFACT_TOTAL = 64 * 1024 * 1024
+
+
+def isolated_key_args(db):
+    return ["/usr/bin/rpmkeys", "--dbpath", str(db), "--define", "_keyring rpmdb",
+            "--define", "_db_backend sqlite"]
+
+
+def isolated_fingerprints(db, fd):
+    listed = inspect_native(isolated_key_args(db) + ["--list"], fd)
+    require(listed.returncode == 0, "Isolated keyring listing failed")
+    fingerprints = []
+    for line in listed.stdout.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{40}) .+ public key", line)
+        require(match is not None, "Unexpected isolated key listing")
+        fingerprints.append(match.group(1).lower())
+    return sorted(fingerprints)
+
+
+def isolated_check(db, path, fd, *, verbose=False):
+    return inspect_native(isolated_key_args(db) + ["--define", "_pkgverify_level all",
+                          "--define", "_pkgverify_flags 0x0", "--checksig"]
+                          + (["--verbose"] if verbose else []) + [str(path)], fd)
+
+
+def prepare_artifact_keyrings(root, bindings, fd):
+    empty = root / "empty-keyring"
+    empty.mkdir(mode=0o700)
+    require(isolated_fingerprints(empty, fd) == [], "Negative-control keyring not empty")
+    trusted = {}
+    for repo, bound in bindings.items():
+        db = root / (repo + "-keyring")
+        db.mkdir(mode=0o700)
+        key = root / (repo + ".key")
+        require(key.as_uri() == bound["uri"] and
+                hashlib.sha256(key.read_bytes()).hexdigest() == bound["key_sha256"],
+                "Publisher key snapshot changed before import")
+        require(isolated_fingerprints(db, fd) == [], "New publisher keyring not empty")
+        imported = inspect_native(isolated_key_args(db) + ["--import", str(key)], fd)
+        require(imported.returncode == 0 and
+                isolated_fingerprints(db, fd) == bound["fingerprints"],
+                "Isolated publisher keyring mismatch")
+        trusted[repo] = db
+    return trusted, empty
+
+
+def exact_artifact_targets(transaction, plan, root, bindings):
+    """Map each validated transaction package to a new private destination."""
+    require(0 < len(plan) <= 100 and
+            sum(record["download_size"] for record in plan) <= MAX_ARTIFACT_TOTAL,
+            "Artifact transaction exceeds qualification size limit")
+    expected = {record["nevra"]: record for record in plan}
+    require(len(expected) == len(plan), "Duplicate expected artifact")
+    targets = []
+    seen = set()
+    for item in transaction.get_transaction_packages():
+        pkg = item.get_package()
+        nevra = pkg.get_full_nevra()
+        require(nevra in expected and nevra not in seen, "Artifact package not in exact plan")
+        record = expected[nevra]
+        checksum = pkg.get_checksum()
+        require(pkg.get_repo_id() == record["repository"] and
+                pkg.get_repo_id() in bindings and pkg.is_pkg_gpgcheck_enabled() and
+                not pkg.is_installed() and pkg.get_name() == record["name"] and
+                checksum.get_type_str().lower() == record["metadata_checksum_algorithm"] and
+                checksum.get_checksum().lower() == record["metadata_checksum"] and
+                pkg.get_download_size() == record["download_size"] and
+                0 < record["download_size"] <= MAX_ARTIFACT_SIZE,
+                "Artifact metadata differs from validated plan")
+        location = pkg.get_location()
+        require(isinstance(location, str) and 0 < len(location) <= 1024 and
+                all(part not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.+~^-]+", part)
+                    for part in location.split("/")) and
+                location.endswith(".rpm") and pkg.get_baseurl() == "",
+                "Unsupported package location or per-package base URL override")
+        directory = root / ("artifact-" + str(len(targets)))
+        directory.mkdir(mode=0o700)
+        targets.append((pkg, record, directory, directory / location.split("/")[-1]))
+        seen.add(nevra)
+    require(seen == set(expected), "Incomplete artifact target coverage")
+    return targets
+
+
+def artifact_digests(path, record):
+    """Read a single bounded root-owned regular file, never follow a symlink."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and
+                not info.st_mode & 0o022 and
+                info.st_size == record["download_size"] and 0 < info.st_size <= MAX_ARTIFACT_SIZE,
+                "Unsafe artifact ownership, mode or size")
+        data = handle.read(MAX_ARTIFACT_SIZE + 1)
+        require(len(data) == info.st_size, "Artifact size changed during read")
+    expected = hashlib.new(record["metadata_checksum_algorithm"], data).hexdigest()
+    require(expected == record["metadata_checksum"], "Artifact metadata checksum mismatch")
+    return hashlib.sha256(data).hexdigest()
+
+
+def header_identity(db, path, fd):
+    # Use the RPM Python binding rather than rpm(8)'s SELinux domain transition.
+    # Only query a previously verified header using the same isolated keyring.
+    code = """
+import rpm, sys
+db, path = sys.argv[1:]
+for key, value in (("_dbpath", db), ("_keyring", "rpmdb"), ("_db_backend", "sqlite"),
+                   ("_pkgverify_level", "all"), ("_pkgverify_flags", "0x0")):
+    rpm.addMacro(key, value)
+ts = rpm.TransactionSet()
+with open(path, "rb") as handle:
+    header = ts.hdrFromFdno(handle.fileno())
+print(f"{header['name']}-{header['epoch'] or 0}:{header['version']}-{header['release']}.{header['arch']}")
+"""
+    queried = inspect_native(["/usr/bin/python3", "-I", "-B", "-c", code,
+                              str(db), str(path)], fd)
+    require(queried.returncode == 0 and len(queried.stdout.splitlines()) == 1,
+            "RPM header identity unavailable")
+    return queried.stdout.splitlines()[0]
+
+
+def verify_artifact(path, record, trusted, empty, fd):
+    first_digest = artifact_digests(path, record)
+    good = isolated_check(trusted, path, fd)
+    require(good.returncode == 0 and good.stdout.splitlines() ==
+            [str(path) + ": digests signatures OK"], "Pinned publisher signature not verified")
+    bad = isolated_check(empty, path, fd)
+    verbose = isolated_check(empty, path, fd, verbose=True)
+    require(bad.returncode == 1 and bad.stdout.splitlines() ==
+            [str(path) + ": digests SIGNATURES NOT OK"] and verbose.returncode == 1 and
+            re.search(r": NOKEY\s*$", verbose.stdout + "\n" + verbose.stderr, re.MULTILINE),
+            "Empty-keyring signature rejection not verified")
+    require(header_identity(trusted, path, fd) == record["nevra"],
+            "Signed RPM header differs from planned NEVRA")
+    require(artifact_digests(path, record) == first_digest,
+            "Artifact changed during verification")
+    return {"nevra": record["nevra"], "repository": record["repository"],
+            "sha256": first_digest, "metadata_checksum_verified": True,
+            "publisher_signature_verified": True, "empty_keyring_rejection_verified": True,
+            "signed_header_verified": True, "size": record["download_size"]}
+
+
+def acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, fd, result):
+    import rpm
+    require(callable(getattr(rpm, "addMacro", None)) and
+            callable(getattr(rpm.TransactionSet, "hdrFromFdno", None)) and
+            callable(getattr(repo_api, "PackageDownloader", None)),
+            "Artifact provider capabilities unavailable")
+    result["stage"] = "isolated publisher keyrings"
+    trusted, empty = prepare_artifact_keyrings(root, bindings, fd)
+    result["stage"] = "exact artifact targets"
+    targets = exact_artifact_targets(transaction, plan, root, bindings)
+    downloader = repo_api.PackageDownloader(base)
+    downloader.set_fail_fast(True)
+    downloader.set_resume(False)
+    # Avoid registering the private destinations in the package cache's
+    # future-transaction cleanup list. Our TemporaryDirectory owns cleanup.
+    downloader.force_keep_packages(True)
+    for pkg, _, directory, _ in targets:
+        downloader.add(pkg, str(directory), 0)
+
+    result["stage"] = "download exact resolved artifacts"
+    conf = base.get_config()
+    require(conf.cacheonly == "all" and not conf.plugins and conf.pkg_gpgcheck and
+            conf.localpkg_gpgcheck and not conf.auto_import_local_keys,
+            "Effective artifact download boundary differs")
+    try:
+        # Metadata is already loaded. No further repository load or resolve.
+        # PackageDownloader checks cacheonly=all; allow package fetch only now.
+        conf.cacheonly = "metadata"
+        require(conf.cacheonly == "metadata" and
+                {r.get_id() for r in current_available(base, repo_api) if r.is_enabled()}
+                == set(bindings), "Artifact download repository restriction differs")
+        downloader.download()
+        require(action_count(downloader.get_failed_packages()) == 0,
+                "Native package downloader reported failed packages")
+    finally:
+        conf.cacheonly = "all"
+
+    result["stage"] = "verify exact artifact checksum and publisher"
+    reports = []
+    for _, record, directory, path in targets:
+        require(list(directory.iterdir()) == [path], "Unexpected staged artifact files")
+        reports.append(verify_artifact(path, record, trusted[record["repository"]], empty, fd))
+    require(isolated_fingerprints(empty, fd) == [] and
+            all(isolated_fingerprints(db, fd) == bindings[repo]["fingerprints"]
+                for repo, db in trusted.items()), "Isolated keyring changed")
+    result["artifacts"] = sorted(reports, key=lambda record: record["nevra"])
+    result["artifact_count"] = len(reports)
+    result["artifacts_verified"] = True
+
+
+def resolve(payload, bindings, result, *, module_witness_build=False, artifact_context=None):
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
     import libdnf5.transaction as transaction_api
@@ -298,14 +490,19 @@ def resolve(payload, bindings, result, *, module_witness_build=False):
                        base_api.GoalProblem_NO_PROBLEM, bindings, result,
                        module_witness=witness if module_witness_build else None)
         result["repositories"] = sorted(bindings)
+        if artifact_context is not None:
+            root, fd = artifact_context
+            # In this candidate path, keep the exact native transaction in
+            # scope until every private artifact has been verified.
+            acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, fd, result)
         return plan
     finally:
         base.unlock_system_repo()
 
 
-def probe(payload):
+def probe(payload, *, acquire=False):
     result = {"verified": False, "authorization": "closed", "stage": "initialisation",
-              "specimen": SPECIMEN, "metadata_only": True, "lock_acquired": False,
+              "specimen": SPECIMEN, "metadata_only": not acquire, "lock_acquired": False,
               "native_lock_acquired": False, "installed_state_unchanged": False}
     fd = None
     before = None
@@ -333,7 +530,12 @@ def probe(payload):
             witness_build = reviewed_module_witness_build(before[0], payload["release"],
                                                            payload["architecture"])
             result["module_witness_build_reviewed"] = witness_build
-            plan = resolve(payload, bindings, result, module_witness_build=witness_build)
+            options = {"module_witness_build": witness_build}
+            if acquire:
+                options["artifact_context"] = (Path(directory), fd)
+            plan = resolve(payload, bindings, result, **options)
+            require(not acquire or result.get("artifacts_verified") is True,
+                    "Artifact verification not complete")
         result["plan"] = plan
         result["plan_sha256"] = hashlib.sha256(
             json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -359,4 +561,6 @@ def probe(payload):
 
 
 if __name__ == "__main__":
-    print(json.dumps(probe(json.load(sys.stdin))))
+    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"]):
+        sys.exit("Unsupported qualification mode")
+    print(json.dumps(probe(json.load(sys.stdin), acquire=sys.argv[1:] == ["--qualify-artifacts"])))

@@ -300,6 +300,140 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(report["module_action_evidence"], "same_base_native_empty")
         base.unlock_system_repo.assert_called_once()
 
+    def test_artifact_keyring_import_is_bound_to_private_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = root / "fedora.key"
+            key.write_bytes(b"publisher")
+            bindings = binding()
+            bindings["fedora"].update(uri=key.as_uri(), key_sha256=hashlib.sha256(b"publisher").hexdigest())
+            with patch.object(PLAN, "isolated_fingerprints", side_effect=[[], [], [FP]]), \
+                 patch.object(PLAN, "inspect_native", return_value=SimpleNamespace(returncode=0)) as native:
+                trusted, empty = PLAN.prepare_artifact_keyrings(root, bindings, 3)
+            self.assertEqual(empty, root / "empty-keyring")
+            native.assert_called_once_with(PLAN.isolated_key_args(trusted["fedora"]) +
+                                           ["--import", str(key)], 3)
+            self.assertEqual(trusted["fedora"].stat().st_mode & 0o777, 0o700)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(PLAN, "isolated_fingerprints", return_value=[]), \
+             patch.object(PLAN, "inspect_native") as native:
+            root = Path(directory)
+            (root / "fedora.key").write_bytes(b"wrong")
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.prepare_artifact_keyrings(root, binding(), 3)
+            native.assert_not_called()
+
+    def test_artifact_target_exactness_and_path_refusal(self):
+        tx = transaction([item()])
+        pkg = tx.get_transaction_packages()[0].get_package()
+        pkg.get_location = lambda: "Packages/h/hello-1.2-3.fc45.x86_64.rpm"
+        pkg.get_baseurl = lambda: ""
+        plan = PLAN.records(tx, 1, 0, binding())
+        with tempfile.TemporaryDirectory() as directory:
+            target = PLAN.exact_artifact_targets(tx, plan, Path(directory), binding())[0]
+            self.assertEqual(target[3].name, "hello-1.2-3.fc45.x86_64.rpm")
+            self.assertEqual(target[2].stat().st_mode & 0o777, 0o700)
+        for location, baseurl in (("../hello.rpm", ""), ("/hello.rpm", ""),
+                                  ("https://example.test/hello.rpm", ""),
+                                  ("Packages/hello.rpm", "https://example.test/")):
+            pkg.get_location = lambda: location
+            pkg.get_baseurl = lambda: baseurl
+            with self.subTest(location=location, baseurl=baseurl), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.exact_artifact_targets(tx, plan, Path(directory), binding())
+
+    def test_artifact_metadata_checksum_and_regular_file(self):
+        data = b"candidate-rpm"
+        record = {"download_size": len(data), "metadata_checksum_algorithm": "sha256",
+                  "metadata_checksum": hashlib.sha256(data).hexdigest()}
+        real_fstat = os.fstat
+        def root_stat(fd):
+            info = list(real_fstat(fd))
+            info[4] = 0
+            return os.stat_result(info)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(PLAN.os, "fstat", side_effect=root_stat):
+            file = Path(directory) / "candidate.rpm"
+            file.write_bytes(data)
+            self.assertEqual(PLAN.artifact_digests(file, record), record["metadata_checksum"])
+            file.write_bytes(b"invalid-data!")
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.artifact_digests(file, record)
+            link = Path(directory) / "link.rpm"
+            link.symlink_to(file)
+            with self.assertRaises(OSError):
+                PLAN.artifact_digests(link, record)
+
+    def test_artifact_signature_controls_and_exact_signed_header(self):
+        path = Path("/private/fixture.rpm")
+        record = PLAN.records(transaction([item()]), 1, 0, binding())[0]
+        good = SimpleNamespace(returncode=0, stdout=str(path) + ": digests signatures OK\n", stderr="")
+        bad = SimpleNamespace(returncode=1, stdout=str(path) + ": digests SIGNATURES NOT OK\n", stderr="")
+        verbose = SimpleNamespace(returncode=1, stdout="signature: NOKEY\n", stderr="")
+        for controls, header, accepted in (
+                ([good, bad, verbose], record["nevra"], True),
+                ([bad, bad, verbose], record["nevra"], False),
+                ([good, good, verbose], record["nevra"], False),
+                ([good, bad, SimpleNamespace(returncode=1, stdout="generic error", stderr="")],
+                 record["nevra"], False),
+                ([good, bad, verbose], "wrong-0:1-2.x86_64", False)):
+            with self.subTest(accepted=accepted, header=header), \
+                 patch.object(PLAN, "artifact_digests", return_value=DIGEST), \
+                 patch.object(PLAN, "isolated_check", side_effect=controls), \
+                 patch.object(PLAN, "header_identity", return_value=header):
+                if accepted:
+                    answer = PLAN.verify_artifact(path, record, Path("/db"), Path("/empty"), 3)
+                    self.assertTrue(answer["publisher_signature_verified"])
+                    self.assertTrue(answer["signed_header_verified"])
+                else:
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.verify_artifact(path, record, Path("/db"), Path("/empty"), 3)
+
+    def test_artifact_downloader_only_uses_existing_package_objects_and_private_paths(self):
+        tx = transaction([item()])
+        pkg = tx.get_transaction_packages()[0].get_package()
+        pkg.get_location = lambda: "Packages/h/hello.rpm"
+        pkg.get_baseurl = lambda: ""
+        tx.download = Mock()
+        tx.run = Mock()
+        tx.test = Mock()
+        plan = PLAN.records(tx, 1, 0, binding())
+        base = Mock()
+        conf = SimpleNamespace(cacheonly="all", plugins=False, pkg_gpgcheck=True,
+                               localpkg_gpgcheck=True, auto_import_local_keys=False)
+        base.get_config.return_value = conf
+        downloader = Mock()
+        downloader.get_failed_packages.return_value = []
+        repo_api = SimpleNamespace(PackageDownloader=Mock(return_value=downloader))
+        repo = Mock()
+        repo.get_id.return_value = "fedora"
+        repo.is_enabled.return_value = True
+        rpm = SimpleNamespace(addMacro=lambda *args: None,
+                              TransactionSet=SimpleNamespace(hdrFromFdno=lambda *args: None))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "artifact-0" / "hello.rpm"
+            def download():
+                self.assertEqual(conf.cacheonly, "metadata")
+                target.write_bytes(b"fixture")
+
+            downloader.download.side_effect = download
+            report = {}
+            with patch.dict(sys.modules, {"rpm": rpm}), \
+                 patch.object(PLAN, "prepare_artifact_keyrings", return_value=({"fedora": root / "db"}, root / "empty")), \
+                 patch.object(PLAN, "current_available", return_value=[repo]), \
+                 patch.object(PLAN, "isolated_fingerprints", side_effect=[[], [FP]]), \
+                 patch.object(PLAN, "verify_artifact", return_value={"nevra": plan[0]["nevra"]}) as verified:
+                PLAN.acquire_exact_artifacts(base, repo_api, tx, plan, binding(), root, 3, report)
+            downloader.add.assert_called_once_with(pkg, str(target.parent), 0)
+            downloader.force_keep_packages.assert_called_once_with(True)
+            verified.assert_called_once_with(target, plan[0], root / "db", root / "empty", 3)
+            self.assertTrue(report["artifacts_verified"])
+            self.assertEqual(conf.cacheonly, "all")
+            tx.download.assert_not_called()
+            tx.run.assert_not_called()
+            tx.test.assert_not_called()
+
     def test_root_refusal_before_lock(self):
         with patch.object(PLAN.os, "geteuid", return_value=1000), patch.object(PLAN.os, "open") as op:
             answer = PLAN.probe(payload())

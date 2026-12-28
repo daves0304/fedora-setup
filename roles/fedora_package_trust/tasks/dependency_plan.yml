@@ -1,16 +1,23 @@
 ---
+- name: Validate explicit artifact qualification selector
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_package_trust_artifact_qualification | default(false)) is boolean
+
 - name: Resolve restricted cached package plan without installation
   become: true
   ansible.builtin.command:
     argv:
       - /usr/bin/timeout
       - --kill-after=10s
-      - 180s
+      - "{{ '360s' if fedora_package_trust_artifact_qualification | default(false) else '180s' }}"
       - /usr/bin/python3
       - -I
       - -B
       - -c
       - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+      - "{{ '--qualify-artifacts' if fedora_package_trust_artifact_qualification | default(false) else '--plan-only' }}"
     stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture']} | to_json }}"
   environment:
     LC_ALL: C
@@ -41,3 +48,14 @@
       - fedora_package_operations_authorised is sameas false
       - fedora_authorised_repositories | length == 0
     fail_msg: "BLOCKED: dependency plan not qualified; gate remains closed."
+
+- name: Require verified artifact coverage without authorization
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_dependency_plan_result.stdout | from_json).artifacts_verified is sameas true
+      - (fedora_dependency_plan_result.stdout | from_json).metadata_only is sameas false
+      - (fedora_dependency_plan_result.stdout | from_json).artifact_count == ((fedora_dependency_plan_result.stdout | from_json).plan | length)
+      - (fedora_dependency_plan_result.stdout | from_json).artifact_count == ((fedora_dependency_plan_result.stdout | from_json).artifacts | length)
+    fail_msg: "BLOCKED: exact artifact verification incomplete; gate remains closed."
+  when: fedora_package_trust_artifact_qualification | default(false)
