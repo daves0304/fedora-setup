@@ -67,6 +67,136 @@ def check(db, path, verbose=False):
                [str(path)])
 
 
+
+def gpg_primary_fingerprints(result):
+    require(result.returncode == 0, "Test signer listing failed")
+    primary = False
+    values = []
+    for line in result.stdout.splitlines():
+        fields = line.split(":")
+        if fields[0] in ("pub", "sub"):
+            primary = fields[0] == "pub"
+        elif fields[0] == "fpr" and primary:
+            require(len(fields) > 9 and re.fullmatch(r"[0-9a-fA-F]{40}", fields[9]),
+                    "Invalid test signer fingerprint")
+            values.append(fields[9].lower())
+            primary = False
+    return values
+
+
+def edit_test_signature(mode, path, db, home, fingerprint=""):
+    """Use installed native RPM bindings; modify only a disposable specimen."""
+    require(mode in ("remove", "sign"), "Unsupported test signature operation")
+    code = """
+import os, sys
+mode, path, db, home, fingerprint = sys.argv[1:]
+os.environ["GNUPGHOME"] = home
+import rpm
+rpm.addMacro("_dbpath", db)
+rpm.addMacro("_keyring", "rpmdb")
+rpm.addMacro("_db_backend", "sqlite")
+rpm.addMacro("_gpg_path", home)
+rpm.addMacro("_openpgp_sign", "gpg")
+if mode == "remove":
+    ok = rpm.delSign(path)
+elif mode == "sign":
+    rpm.addMacro("_openpgp_sign_id", fingerprint)
+    ok = rpm.addSign(path, keyid=fingerprint)
+else:
+    ok = False
+sys.exit(0 if ok is True else 1)
+"""
+    return run(["/usr/bin/python3", "-I", "-B", "-c", code, mode, str(path),
+                str(db), str(home), fingerprint], 120)
+
+
+def qualify_negative_signatures(root, trusted, empty, expected, specimen_data, report):
+    # The host keyring is never a destination for imports or signing operations.
+    gnupg = root / "gnupg"
+    gnupg.mkdir(mode=0o700)
+    signer_db = root / "test-signer"
+    signer_db.mkdir(mode=0o700)
+    gpg = ["/usr/bin/gpg", "--no-options", "--homedir", str(gnupg),
+           "--batch", "--no-tty"]
+    try:
+        report["stage"] = "unsigned specimen creation"
+        unsigned = root / "unsigned.rpm"
+        unsigned.write_bytes(specimen_data)
+        result = edit_test_signature("remove", unsigned, trusted, gnupg)
+        report["remove_signature_exit"] = result.returncode
+        require(result.returncode == 0 and unsigned.read_bytes() != specimen_data,
+                "Native signature removal did not produce a new specimen")
+
+        report["stage"] = "unsigned specimen verification"
+        bad = check(trusted, unsigned)
+        verbose = check(trusted, unsigned, verbose=True)
+        detail = verbose.stdout + "\n" + verbose.stderr
+        report.update(unsigned_exit=bad.returncode,
+                      unsigned_verdict=classify(bad, unsigned),
+                      unsigned_missing_signature=bool(re.search(
+                          r"signature:\s*NOTFOUND\s*$", detail, re.MULTILINE | re.IGNORECASE)),
+                      unsigned_missing_key=bool(re.search(r": NOKEY\s*$", detail, re.MULTILINE)))
+        require(report["unsigned_verdict"] == "signature_rejected" and
+                report["unsigned_missing_signature"] and not report["unsigned_missing_key"],
+                "Unsigned intact specimen rejection not proven")
+
+        report["stage"] = "temporary unapproved test signer"
+        generated = run(gpg + ["--pinentry-mode", "loopback", "--passphrase", "",
+                               "--quick-generate-key",
+                               "Fedora setup disposable test signer <rpm-probe@example.invalid>",
+                               "rsa3072", "sign", "1d"], 180)
+        report["test_key_generation_exit"] = generated.returncode
+        require(generated.returncode == 0, "Disposable signing key generation failed")
+        keys = gpg_primary_fingerprints(run(gpg + ["--with-colons", "--list-keys"]))
+        require(len(keys) == 1 and keys[0] not in expected,
+                "Test signer not distinct from approved key")
+        fp = keys[0]
+        report["unapproved_fingerprint"] = fp
+        exported = run(gpg + ["--armor", "--export", fp])
+        require(exported.returncode == 0 and exported.stdout.startswith(
+                    "-----BEGIN PGP PUBLIC KEY BLOCK-----"), "Test public key export failed")
+        key_path = root / "test-signer.key"
+        key_path.write_text(exported.stdout)
+        key_path.chmod(0o600)
+        require(fingerprints(run(key_args(signer_db) + ["--list"])) == [],
+                "New test signer keyring not empty")
+        require(run(key_args(signer_db) + ["--import", str(key_path)]).returncode == 0 and
+                fingerprints(run(key_args(signer_db) + ["--list"])) == [fp],
+                "Test signer keyring mismatch")
+
+        report["stage"] = "unapproved signer specimen creation"
+        resigned = root / "unapproved.rpm"
+        resigned.write_bytes(unsigned.read_bytes())
+        signed = edit_test_signature("sign", resigned, signer_db, gnupg, fp)
+        report["test_sign_exit"] = signed.returncode
+        require(signed.returncode == 0 and resigned.read_bytes() != unsigned.read_bytes(),
+                "Native test signing did not produce a new specimen")
+
+        report["stage"] = "unapproved signer specimen verification"
+        positive = check(signer_db, resigned)
+        negative = check(trusted, resigned)
+        verbose = check(trusted, resigned, verbose=True)
+        report.update(test_signer_exit=positive.returncode,
+                      test_signer_verdict=classify(positive, resigned),
+                      unapproved_exit=negative.returncode,
+                      unapproved_verdict=classify(negative, resigned),
+                      unapproved_missing_key=bool(re.search(r": NOKEY\s*$",
+                          verbose.stdout + "\n" + verbose.stderr, re.MULTILINE)))
+        require(report["test_signer_verdict"] == "accepted" and
+                report["unapproved_verdict"] == "signature_rejected" and
+                report["unapproved_missing_key"],
+                "Valid but unapproved signer rejection not proven")
+        require(fingerprints(run(key_args(signer_db) + ["--list"])) == [fp] and
+                fingerprints(run(key_args(trusted) + ["--list"])) == expected and
+                fingerprints(run(key_args(empty) + ["--list"])) == [],
+                "Independent keyrings changed")
+    finally:
+        # Kill only the agent(s) associated with the explicitly temporary home.
+        cleaned = run(["/usr/bin/gpgconf", "--homedir", str(gnupg), "--kill", "all"])
+        report["test_agent_stopped"] = cleaned.returncode == 0
+        require(report["test_agent_stopped"], "Temporary GnuPG agent cleanup failed")
+
+
 def probe(snapshot):
     report = {"verified": False, "stage": "initialisation"}
     host_before = None
@@ -163,7 +293,10 @@ def probe(snapshot):
             require(report["tampered_verdict"] in ("digest_rejected", "signature_rejected"),
                     "Tampered specimen rejection not proven")
 
+            qualify_negative_signatures(root, trusted, empty, expected, specimen_data, report)
+
             report["stage"] = "final isolation verification"
+            require(specimen.read_bytes() == specimen_data, "Original specimen changed")
             require(fingerprints(run(key_args(trusted) + ["--list"])) == expected and
                     fingerprints(run(key_args(empty) + ["--list"])) == [],
                     "Isolated keyring changed unexpectedly")
