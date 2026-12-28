@@ -389,24 +389,103 @@ def verify_artifact(path, record, trusted, empty, fd):
             "signed_header_verified": True, "size": record["download_size"]}
 
 
+def artifact_download_callbacks(repo_api, targets):
+    """Track native terminal status for every planned package, without logging URLs."""
+    class Callbacks(repo_api.DownloadCallbacks):
+        def __init__(self):
+            super().__init__()
+            self.expected = {i: record for i, (_, record, _, _) in enumerate(targets, 1)}
+            self.started = set()
+            self.terminal = {}
+            self.invalid = False
+            self.mirror_failures = 0
+
+        def add_new_download(self, user_data, description, total_to_download):
+            record = self.expected.get(user_data) if type(user_data) is int else None
+            if (record is None or user_data in self.started or description != record["nevra"]
+                    or total_to_download != record["download_size"]):
+                self.invalid = True
+                return 0
+            self.started.add(user_data)
+            return user_data
+
+        def end(self, user_cb_data, status, msg):
+            if (type(user_cb_data) is not int or user_cb_data not in self.started
+                    or user_cb_data in self.terminal):
+                self.invalid = True
+                return 0
+            labels = {
+                self.TransferStatus_SUCCESSFUL: "successful",
+                self.TransferStatus_ALREADYEXISTS: "already_exists",
+                self.TransferStatus_ERROR: "error",
+            }
+            self.terminal[user_cb_data] = labels.get(status, "unknown")
+            return 0
+
+        def progress(self, user_cb_data, total_to_download, downloaded):
+            return 0
+
+        def mirror_failure(self, user_cb_data, msg, url):
+            self.mirror_failures += 1
+            return 0
+
+        def report(self):
+            return {"expected_count": len(self.expected), "started_count": len(self.started),
+                    "terminal_count": len(self.terminal), "invalid_callback": self.invalid,
+                    "mirror_failure_count": self.mirror_failures,
+                    "statuses": [
+                        {"nevra": record["nevra"], "status": self.terminal.get(i, "missing")}
+                        for i, record in self.expected.items()]}
+
+        def complete(self):
+            return (not self.invalid and set(self.expected) == self.started == set(self.terminal)
+                    and all(status in ("successful", "already_exists")
+                            for status in self.terminal.values()))
+
+    return Callbacks()
+
+
+def require_download_completion(downloader, callbacks, result):
+    failed = downloader.get_failed_packages()
+    count = action_count(failed)
+    binding = type(failed).__name__
+    result["native_failed_package_count"] = count
+    result["native_failed_package_binding"] = binding
+    require(callbacks.complete(), "Native download completion not verified for every package")
+    if count is None:
+        # Some SWIG return types are opaque. Only the explicitly reviewed
+        # build may use complete native callbacks plus subsequent exact files,
+        # checksums and signatures instead of asserting a fictional count.
+        require(binding == "SwigPyObject" and result.get("module_witness_build_reviewed") is True,
+                "Native failed-package container not inspectable")
+        result["download_completion_evidence"] = "native_per_package_callbacks"
+    else:
+        require(count == 0, "Native package downloader reported failed packages")
+        result["download_completion_evidence"] = "native_callbacks_and_failed_count"
+
+
 def acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, fd, result):
     import rpm
     require(callable(getattr(rpm, "addMacro", None)) and
             callable(getattr(rpm.TransactionSet, "hdrFromFdno", None)) and
-            callable(getattr(repo_api, "PackageDownloader", None)),
+            callable(getattr(repo_api, "PackageDownloader", None)) and
+            callable(getattr(repo_api, "DownloadCallbacks", None)) and
+            callable(getattr(repo_api, "DownloadCallbacksUniquePtr", None)),
             "Artifact provider capabilities unavailable")
     result["stage"] = "isolated publisher keyrings"
     trusted, empty = prepare_artifact_keyrings(root, bindings, fd)
     result["stage"] = "exact artifact targets"
     targets = exact_artifact_targets(transaction, plan, root, bindings)
+    callbacks = artifact_download_callbacks(repo_api, targets)
+    base.set_download_callbacks(repo_api.DownloadCallbacksUniquePtr(callbacks))
     downloader = repo_api.PackageDownloader(base)
     downloader.set_fail_fast(True)
     downloader.set_resume(False)
     # Avoid registering the private destinations in the package cache's
     # future-transaction cleanup list. Our TemporaryDirectory owns cleanup.
     downloader.force_keep_packages(True)
-    for pkg, _, directory, _ in targets:
-        downloader.add(pkg, str(directory), 0)
+    for index, (pkg, _, directory, _) in enumerate(targets, 1):
+        downloader.add(pkg, str(directory), index)
 
     result["stage"] = "download exact resolved artifacts"
     conf = base.get_config()
@@ -420,11 +499,16 @@ def acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, f
         require(conf.cacheonly == "metadata" and
                 {r.get_id() for r in current_available(base, repo_api) if r.is_enabled()}
                 == set(bindings), "Artifact download repository restriction differs")
+        result["native_download_returned"] = False
         downloader.download()
-        require(action_count(downloader.get_failed_packages()) == 0,
-                "Native package downloader reported failed packages")
+        result["native_download_returned"] = True
+        require_download_completion(downloader, callbacks, result)
     finally:
         conf.cacheonly = "all"
+        result["native_download_callbacks"] = callbacks.report()
+        result["staged_file_coverage"] = [
+            {"nevra": record["nevra"], "exact_filename_present": list(directory.iterdir()) == [path]}
+            for _, record, directory, path in targets]
 
     result["stage"] = "verify exact artifact checksum and publisher"
     reports = []

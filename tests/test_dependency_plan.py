@@ -53,6 +53,12 @@ def transaction(items, problems=0, count=None, groups=()):
                            get_transaction_packages_count=lambda: len(items) if count is None else count)
 
 
+class FakeDownloadCallbacks:
+    TransferStatus_SUCCESSFUL = 0
+    TransferStatus_ALREADYEXISTS = 1
+    TransferStatus_ERROR = 2
+
+
 class PlanTests(unittest.TestCase):
     def test_only_verified_fedora_snapshots_bound(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -404,7 +410,9 @@ class PlanTests(unittest.TestCase):
         base.get_config.return_value = conf
         downloader = Mock()
         downloader.get_failed_packages.return_value = []
-        repo_api = SimpleNamespace(PackageDownloader=Mock(return_value=downloader))
+        repo_api = SimpleNamespace(PackageDownloader=Mock(return_value=downloader),
+                                   DownloadCallbacks=FakeDownloadCallbacks,
+                                   DownloadCallbacksUniquePtr=lambda x: x)
         repo = Mock()
         repo.get_id.return_value = "fedora"
         repo.is_enabled.return_value = True
@@ -415,7 +423,11 @@ class PlanTests(unittest.TestCase):
             target = root / "artifact-0" / "hello.rpm"
             def download():
                 self.assertEqual(conf.cacheonly, "metadata")
+                callbacks = base.set_download_callbacks.call_args.args[0]
+                self.assertEqual(callbacks.add_new_download(1, plan[0]["nevra"],
+                                                            plan[0]["download_size"]), 1)
                 target.write_bytes(b"fixture")
+                callbacks.end(1, callbacks.TransferStatus_SUCCESSFUL, None)
 
             downloader.download.side_effect = download
             report = {}
@@ -425,7 +437,7 @@ class PlanTests(unittest.TestCase):
                  patch.object(PLAN, "isolated_fingerprints", side_effect=[[], [FP]]), \
                  patch.object(PLAN, "verify_artifact", return_value={"nevra": plan[0]["nevra"]}) as verified:
                 PLAN.acquire_exact_artifacts(base, repo_api, tx, plan, binding(), root, 3, report)
-            downloader.add.assert_called_once_with(pkg, str(target.parent), 0)
+            downloader.add.assert_called_once_with(pkg, str(target.parent), 1)
             downloader.force_keep_packages.assert_called_once_with(True)
             verified.assert_called_once_with(target, plan[0], root / "db", root / "empty", 3)
             self.assertTrue(report["artifacts_verified"])
@@ -433,6 +445,52 @@ class PlanTests(unittest.TestCase):
             tx.download.assert_not_called()
             tx.run.assert_not_called()
             tx.test.assert_not_called()
+
+    def test_download_callback_must_cover_exact_native_package(self):
+        record = PLAN.records(transaction([item()]), 1, 0, binding())[0]
+        api = SimpleNamespace(DownloadCallbacks=FakeDownloadCallbacks)
+        targets = [(None, record, None, None)]
+        for status, complete in ((0, True), (1, True), (2, False), (42, False), (None, False)):
+            c = PLAN.artifact_download_callbacks(api, targets)
+            c.add_new_download(1, record["nevra"], record["download_size"])
+            if status is not None:
+                c.end(1, status, "do not log this")
+            self.assertIs(c.complete(), complete)
+            self.assertNotIn("do not log this", str(c.report()))
+        for bad_data, bad_description, bad_size in ((0, record["nevra"], record["download_size"]),
+                                                      (1, "wrong", record["download_size"]),
+                                                      (1, record["nevra"], 1)):
+            c = PLAN.artifact_download_callbacks(api, targets)
+            c.add_new_download(bad_data, bad_description, bad_size)
+            self.assertFalse(c.complete())
+        c = PLAN.artifact_download_callbacks(api, targets)
+        c.add_new_download(1, record["nevra"], record["download_size"])
+        c.end(1, 0, None)
+        c.end(1, 0, None)
+        self.assertFalse(c.complete())
+
+    def test_opaque_failed_package_binding_needs_reviewed_build_and_full_callbacks(self):
+        class SwigPyObject:
+            pass
+
+        downloader = Mock()
+        callbacks = Mock()
+        for failed, reviewed, complete, allowed in (
+                ([], False, True, True), ([item()], True, True, False),
+                (SwigPyObject(), True, True, True), (SwigPyObject(), False, True, False),
+                (SwigPyObject(), True, False, False), (object(), True, True, False),
+                ([], True, False, False)):
+            downloader.get_failed_packages.return_value = failed
+            callbacks.complete.return_value = complete
+            report = {"module_witness_build_reviewed": reviewed}
+            if allowed:
+                PLAN.require_download_completion(downloader, callbacks, report)
+                if isinstance(failed, SwigPyObject):
+                    self.assertIsNone(report["native_failed_package_count"])
+                    self.assertEqual(report["download_completion_evidence"], "native_per_package_callbacks")
+            else:
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.require_download_completion(downloader, callbacks, report)
 
     def test_root_refusal_before_lock(self):
         with patch.object(PLAN.os, "geteuid", return_value=1000), patch.object(PLAN.os, "open") as op:
