@@ -1,0 +1,30 @@
+---
+- name: Explicit isolated Fedora RPM signature qualification
+  hosts: fedora
+  gather_facts: true
+  tasks:
+    - name: Require mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+
+    - name: Initialise closed package trust gate
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: initialise.yml
+
+    - name: Report check mode boundary
+      ansible.builtin.debug:
+        msg: "CHECK: specimen download and isolated key imports skipped; package gate closed."
+      when: ansible_check_mode
+
+    - name: Verify current publisher policy without changing configuration
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: validate.yml
+      when: not ansible_check_mode
+
+    - name: Perform explicit isolated specimen qualification
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: isolated_rpm_probe.yml
+      when: not ansible_check_mode
