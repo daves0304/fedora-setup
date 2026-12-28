@@ -97,6 +97,38 @@ class PlanTests(unittest.TestCase):
             with self.assertRaises(PLAN.PlanError):
                 PLAN.records(bad, 1, 0, binding())
 
+    def test_truthy_swig_empty_containers(self):
+        class TruthyEmpty:
+            def __bool__(self):
+                return True
+            def __len__(self):
+                return 0
+
+        class SizeOnly:
+            def size(self):
+                return 0
+
+        report = {}
+        tx = transaction([item()], groups=TruthyEmpty())
+        tx.get_transaction_modules = lambda: SizeOnly()
+        self.assertEqual(len(PLAN.records(tx, 1, 0, binding(), report)), 1)
+        self.assertEqual(report["non_rpm_action_counts"], {"groups": 0, "environments": 0, "modules": 0})
+
+    def test_opaque_or_nonempty_swig_action_container_refuses(self):
+        class NonEmpty:
+            def __bool__(self):
+                return False
+            def size(self):
+                return 1
+
+        for value, expected in ((object(), None), (NonEmpty(), 1)):
+            tx = transaction([item()])
+            tx.get_transaction_modules = lambda: value
+            report = {}
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.records(tx, 1, 0, binding(), report)
+            self.assertEqual(report["non_rpm_action_counts"]["modules"], expected)
+
     def test_repository_restriction_and_binding(self):
         class Repo:
             def __init__(self, ident):

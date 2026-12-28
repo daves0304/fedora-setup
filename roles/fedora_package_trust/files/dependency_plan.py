@@ -82,11 +82,34 @@ def validated_snapshots(payload, directory):
     return bindings
 
 
-def records(transaction, expected_action, no_problem, bindings):
+def action_count(items):
+    """SWIG objects need not implement Python truthiness as container emptiness."""
+    try:
+        count = len(items)
+    except TypeError:
+        size = getattr(items, "size", None)
+        if not callable(size):
+            return None
+        count = size()
+    return count if type(count) is int and count >= 0 else None
+
+
+def records(transaction, expected_action, no_problem, bindings, report=None):
     require(transaction.get_problems() == no_problem, "Dependency resolution reported problems")
-    require(not (transaction.get_transaction_groups() or
-                 transaction.get_transaction_environments() or
-                 transaction.get_transaction_modules()), "Non-RPM actions in plan")
+    counts = {}
+    binding_types = {}
+    for name, getter in (("groups", transaction.get_transaction_groups),
+                         ("environments", transaction.get_transaction_environments),
+                         ("modules", transaction.get_transaction_modules)):
+        items = getter()
+        counts[name] = action_count(items)
+        binding_types[name] = type(items).__name__
+    if report is not None:
+        report["non_rpm_action_counts"] = counts
+        report["non_rpm_binding_types"] = binding_types
+    require(all(count is not None for count in counts.values()),
+            "Non-RPM action container not inspectable")
+    require(all(count == 0 for count in counts.values()), "Non-RPM actions in plan")
     result = []
     names = []
     seen = set()
@@ -207,7 +230,7 @@ def resolve(payload, bindings, result):
         transaction = goal.resolve()
         result["stage"] = "validate package identities"
         plan = records(transaction, transaction_api.TransactionItemAction_INSTALL,
-                       base_api.GoalProblem_NO_PROBLEM, bindings)
+                       base_api.GoalProblem_NO_PROBLEM, bindings, result)
         result["repositories"] = sorted(bindings)
         return plan
     finally:
