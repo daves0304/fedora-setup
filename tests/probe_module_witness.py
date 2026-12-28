@@ -71,6 +71,11 @@ def check_transaction(transaction, base_api, expected_empty):
     return empty
 
 
+def request_fixture_module(base_api, goal):
+    # Unlike add_rpm_install(), the 5.4.10.0 module API has no default settings.
+    goal.add_module_enable("proof-parent:stable", base_api.GoalJobSettings())
+
+
 def exercise(root, report):
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
@@ -114,10 +119,13 @@ def exercise(root, report):
     report["empty_control"] = check_transaction(first.resolve(), base_api, True)
 
     # This changes only the fixture Base's in-memory module state, not the host.
-    report["stage"] = "module-only transaction"
+    report["stage"] = "module-only goal creation"
     goal = base_api.Goal(base)
-    goal.add_module_enable("proof-parent:stable")
+    report["stage"] = "module-only request"
+    request_fixture_module(base_api, goal)
+    report["stage"] = "module-only resolve"
     transaction = goal.resolve()
+    report["stage"] = "module-only inspect"
     report["module_only_empty"] = check_transaction(transaction, base_api, False)
 
     report["stage"] = "same-Base empty-request witness"

@@ -29,6 +29,18 @@ class ModuleWitnessFixtureTests(unittest.TestCase):
             modules = (root / "repodata/modules.yaml").read_text()
             self.assertIn("proof-child: [stable]", modules)
 
+    def test_module_request_supplies_explicit_goal_settings(self):
+        settings = object()
+        calls = []
+
+        def add_module_enable(spec, supplied_settings):
+            calls.append((spec, supplied_settings))
+
+        api = SimpleNamespace(GoalJobSettings=lambda: settings)
+        goal = SimpleNamespace(add_module_enable=add_module_enable)
+        PROBE.request_fixture_module(api, goal)
+        self.assertEqual(calls, [("proof-parent:stable", settings)])
+
     def test_native_empty_predicate_strict_and_action_checks(self):
         api = SimpleNamespace(GoalProblem_NO_PROBLEM=0)
 
