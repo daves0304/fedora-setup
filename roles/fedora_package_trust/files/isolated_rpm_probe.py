@@ -190,6 +190,7 @@ def qualify_negative_signatures(root, trusted, empty, expected, specimen_data, r
                 fingerprints(run(key_args(trusted) + ["--list"])) == expected and
                 fingerprints(run(key_args(empty) + ["--list"])) == [],
                 "Independent keyrings changed")
+        return {"unsigned": unsigned.read_bytes(), "unapproved": resigned.read_bytes()}
     finally:
         # Kill only the agent(s) associated with the explicitly temporary home.
         cleaned = run(["/usr/bin/gpgconf", "--homedir", str(gnupg), "--kill", "all"])
@@ -197,7 +198,7 @@ def qualify_negative_signatures(root, trusted, empty, expected, specimen_data, r
         require(report["test_agent_stopped"], "Temporary GnuPG agent cleanup failed")
 
 
-def probe(snapshot, export_positive=False):
+def probe(snapshot, export_positive=False, export_all=False):
     report = {"verified": False, "stage": "initialisation"}
     host_before = None
     package_before = None
@@ -293,7 +294,8 @@ def probe(snapshot, export_positive=False):
             require(report["tampered_verdict"] in ("digest_rejected", "signature_rejected"),
                     "Tampered specimen rejection not proven")
 
-            qualify_negative_signatures(root, trusted, empty, expected, specimen_data, report)
+            negative_data = qualify_negative_signatures(root, trusted, empty, expected, specimen_data, report)
+            negative_data["tampered"] = damaged.read_bytes()
 
             report["stage"] = "final isolation verification"
             require(specimen.read_bytes() == specimen_data, "Original specimen changed")
@@ -329,10 +331,17 @@ def probe(snapshot, export_positive=False):
         report["transaction_fixture"] = {
             "name": report["package"], "sha256": report["sha256"],
             "data": base64.b64encode(specimen_data).decode("ascii")}
+    if export_all and report["verified"]:
+        report["transaction_fixtures"] = {
+            name: {"name": report["package"], "sha256": hashlib.sha256(data).hexdigest(),
+                   "data": base64.b64encode(data).decode("ascii")}
+            for name, data in {"positive": specimen_data, **negative_data}.items()}
     return report
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--positive-transaction-fixture"]):
+    if sys.argv[1:] not in ([], ["--positive-transaction-fixture"], ["--transaction-fixtures"]):
         sys.exit("Unsupported qualification mode")
-    print(json.dumps(probe(json.load(sys.stdin), bool(sys.argv[1:]))))
+    print(json.dumps(probe(json.load(sys.stdin),
+                           export_positive=sys.argv[1:] == ["--positive-transaction-fixture"],
+                           export_all=sys.argv[1:] == ["--transaction-fixtures"])))

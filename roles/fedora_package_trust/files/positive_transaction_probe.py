@@ -1,4 +1,4 @@
-"""Root-only, positive local-RPM transaction TESTS; no installation mode."""
+"""Root-only, positive and negative local-RPM transaction TESTS; no installation mode."""
 import base64
 import fcntl
 import hashlib
@@ -13,6 +13,7 @@ import tempfile
 
 LOCK = "/run/lock/fedora-setup-maintenance.lock"
 DNF_TOOLS = ("/usr/bin/dnf", "/usr/bin/yum")
+NEGATIVE_CASES = ("unsigned", "unapproved", "tampered")
 
 
 class ProbeError(Exception):
@@ -83,6 +84,46 @@ def native_policy(fd):
             "Native RPM verification policy differs from discovered baseline")
 
 
+
+def negative_verdict(outcome):
+    """A failure code alone is not cryptographic rejection evidence."""
+    if not 0 < outcome.returncode < 255:
+        return "unrecognised"
+    detail = outcome.stdout + "\n" + outcome.stderr
+    if re.search(r"(?i)\b(?:digest|checksum)\b[^\n]*(?:\bBAD\b|mismatch|fail|invalid|not match)", detail):
+        return "digest_rejected"
+    if re.search(r"(?i)\b(?:NOKEY|NOTTRUSTED)\b|\b(?:no|missing) (?:gpg |pgp |openpgp )?signature\b|"
+                 r"\bnot signed\b|\b(?:gpg|pgp) check (?:failed|failure)\b|"
+                 r"\bsignature\b[^\n]*(?:\bBAD\b|\bNOTFOUND\b|fail|invalid|not trusted|not found|not present|missing|not verified)|"
+                 r"\bpublic key\b[^\n]*(?:not installed|not found|not available|missing)", detail):
+        return "signature_rejected"
+    return "unrecognised"
+
+
+def root_negative_check(path, case, fd):
+    """Crosscheck the exact root-owned specimen with native verification first."""
+    checked = run(["/usr/bin/rpmkeys", "--checksig", str(path)], fd)
+    prefix = str(path) + ": "
+    value = checked.stdout.strip()
+    if checked.returncode != 1 or not value.startswith(prefix):
+        return False
+    verdict = value[len(prefix):]
+    if case in ("unsigned", "unapproved"):
+        return verdict == "digests SIGNATURES NOT OK"
+    return verdict in ("DIGESTS signatures NOT OK", "DIGESTS SIGNATURES NOT OK", "DIGESTS NOT OK",
+                       "digests SIGNATURES NOT OK")
+
+
+def verify_dnf_boundary(args, fd):
+    config = run(args + ["--dump-main-config"], fd)
+    lines = config.stdout.splitlines()
+    require(config.returncode == 0 and all(line in lines for line in
+            ("pkg_gpgcheck = 1", "localpkg_gpgcheck = 1", "tsflags = test")),
+            "Effective DNF test/signature settings not verified")
+    require(no_enabled_repositories(run(args + ["repolist", "--enabled"], fd)),
+            "Enabled repository set not empty")
+
+
 def probe(payload):
     result = {"verified": False, "stage": "initialisation", "tools": {}}
     fd = None
@@ -91,6 +132,15 @@ def probe(payload):
         require(os.geteuid() == 0, "Root required for native transaction tests")
         fixture = payload["fixture"]
         data = fixture_bytes(fixture)
+        negatives = payload.get("negatives")
+        negative_data = {}
+        if negatives is not None:
+            require(set(negatives) == set(NEGATIVE_CASES), "Incomplete negative specimen set")
+            for case in NEGATIVE_CASES:
+                require(negatives[case]["name"] == fixture["name"], "Specimen name mismatch")
+                negative_data[case] = fixture_bytes(negatives[case])
+            require(len({fixture["sha256"], *(item["sha256"] for item in negatives.values())}) == 4,
+                    "Negative specimens not distinct")
         require(Path("/usr/bin/dnf").resolve() == Path("/usr/bin/dnf5") and
                 Path("/usr/bin/yum").resolve() == Path("/usr/bin/dnf5"),
                 "DNF/YUM entry points differ from qualified discovery")
@@ -112,6 +162,11 @@ def probe(payload):
                 set(payload["specimen_fingerprints"]).issubset(before[2]) and
                 len(payload["specimen_fingerprints"]) == 1,
                 "Live key inventory does not match approved policy")
+        if negatives is not None:
+            unapproved = payload["unapproved_fingerprint"]
+            require(re.fullmatch(r"[0-9a-f]{40}", unapproved) is not None and
+                    unapproved not in before[2] and unapproved not in payload["allowed_fingerprints"],
+                    "Test signer is not demonstrably unapproved")
         native_policy(fd)
         absent = run(["/usr/bin/rpm", "-q", "hello"], fd)
         require(absent.returncode == 1 and absent.stdout.strip() ==
@@ -130,13 +185,7 @@ def probe(payload):
                 result["stage"] = name + " positive transaction test"
                 native_policy(fd)
                 args = dnf_args(executable)
-                config = run(args + ["--dump-main-config"], fd)
-                lines = config.stdout.splitlines()
-                require(config.returncode == 0 and all(line in lines for line in
-                        ("pkg_gpgcheck = 1", "localpkg_gpgcheck = 1", "tsflags = test")),
-                        "Effective DNF test/signature settings not verified")
-                require(no_enabled_repositories(run(args + ["repolist", "--enabled"], fd)),
-                        "Enabled repository set not empty")
+                verify_dnf_boundary(args, fd)
                 outcome = run(args + ["install", str(path)], fd, 300)
                 combined = (outcome.stdout + "\n" + outcome.stderr).lower()
                 nonempty = "transaction summary" in combined and "hello" in combined
@@ -152,6 +201,38 @@ def probe(payload):
             result["tools"]["rpm"] = {"exit": outcome.returncode}
             require(outcome.returncode == 0, "Direct RPM transaction test failed")
             require(snapshot(fd) == before, "Live package or signing-key state changed")
+            if negatives is not None:
+                result["negative_results"] = {}
+                for case in NEGATIVE_CASES:
+                    result["stage"] = "root " + case + " specimen re-verification"
+                    case_dir = Path(directory) / case
+                    case_dir.mkdir(mode=0o700)
+                    negative_path = case_dir / fixture["name"]
+                    negative_path.write_bytes(negative_data[case])
+                    negative_path.chmod(0o600)
+                    require(root_negative_check(negative_path, case, fd),
+                            "Negative specimen not independently rejected by live RPM policy")
+                    result["negative_results"][case] = {}
+                    for executable in (*DNF_TOOLS, "/usr/bin/rpm"):
+                        name = Path(executable).name
+                        result["stage"] = name + " " + case + " transaction test"
+                        native_policy(fd)
+                        if executable in DNF_TOOLS:
+                            args = dnf_args(executable)
+                            verify_dnf_boundary(args, fd)
+                            outcome = run(args + ["install", str(negative_path)], fd, 300)
+                        else:
+                            outcome = run(rpm_test_args(negative_path), fd)
+                        verdict = negative_verdict(outcome)
+                        result["negative_results"][case][name] = {
+                            "exit": outcome.returncode, "verdict": verdict}
+                        require(snapshot(fd) == before, "Live package or signing-key state changed")
+                        require(verdict == "signature_rejected" or
+                                (case == "tampered" and verdict == "digest_rejected"),
+                                "Native negative transaction rejection not proven")
+                        require(hashlib.sha256(negative_path.read_bytes()).hexdigest() ==
+                                negatives[case]["sha256"], "Root negative specimen changed")
+                result["negative_controls_verified"] = True
             require(hashlib.sha256(path.read_bytes()).hexdigest() == fixture["sha256"],
                     "Root specimen changed")
         result.update(stage="complete", verified=True, package=fixture["name"])

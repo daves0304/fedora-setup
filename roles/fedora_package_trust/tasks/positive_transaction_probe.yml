@@ -8,7 +8,7 @@
       - fedora_package_operations_authorised is sameas false
       - fedora_authorised_repositories | length == 0
 
-- name: Generate previously qualified positive specimen in private user context
+- name: Generate independently qualified positive and negative specimens in private user context
   become: false
   ansible.builtin.command:
     argv:
@@ -17,7 +17,7 @@
       - -B
       - -c
       - "{{ lookup('ansible.builtin.file', role_path ~ '/files/isolated_rpm_probe.py') }}"
-      - --positive-transaction-fixture
+      - --transaction-fixtures
     stdin: "{{ trust_verified_key_snapshots['fedora'] | to_json }}"
   register: positive_specimen
   no_log: true
@@ -25,17 +25,17 @@
 
 - name: Report isolated qualification without specimen bytes
   ansible.builtin.debug:
-    msg: "{{ (positive_specimen.stdout | from_json) | dict2items | rejectattr('key', 'equalto', 'transaction_fixture') | list | items2dict }}"
+    msg: "{{ (positive_specimen.stdout | from_json) | dict2items | rejectattr('key', 'equalto', 'transaction_fixtures') | list | items2dict }}"
 
 - name: Require valid isolated qualification before privileged test
   ansible.builtin.assert:
     quiet: true
     that:
       - (positive_specimen.stdout | from_json).verified is sameas true
-      - "'transaction_fixture' in (positive_specimen.stdout | from_json)"
+      - "'transaction_fixtures' in (positive_specimen.stdout | from_json)"
     fail_msg: Positive specimen qualification incomplete; gate remains closed.
 
-- name: Execute native positive test transactions under shared lock
+- name: Execute native positive and negative test transactions under shared lock
   become: true
   ansible.builtin.command:
     argv:
@@ -44,7 +44,7 @@
       - -B
       - -c
       - "{{ lookup('ansible.builtin.file', role_path ~ '/files/positive_transaction_probe.py') }}"
-    stdin: "{{ {'fixture': (positive_specimen.stdout | from_json).transaction_fixture, 'allowed_fingerprints': trust_allowed_keys, 'specimen_fingerprints': trust_verified_key_snapshots['fedora'].fingerprints} | to_json }}"
+    stdin: "{{ {'fixture': (positive_specimen.stdout | from_json).transaction_fixtures.positive, 'negatives': ((positive_specimen.stdout | from_json).transaction_fixtures | dict2items | rejectattr('key', 'equalto', 'positive') | list | items2dict), 'unapproved_fingerprint': (positive_specimen.stdout | from_json).unapproved_fingerprint, 'allowed_fingerprints': trust_allowed_keys, 'specimen_fingerprints': trust_verified_key_snapshots['fedora'].fingerprints} | to_json }}"
   register: positive_transaction
   no_log: true
   changed_when: false
@@ -53,11 +53,12 @@
   ansible.builtin.debug:
     msg: "{{ positive_transaction.stdout | from_json }}"
 
-- name: Require positive test transactions and unchanged live state
+- name: Require positive and negative test transactions and unchanged live state
   ansible.builtin.assert:
     quiet: true
     that:
       - (positive_transaction.stdout | from_json).verified is sameas true
+      - (positive_transaction.stdout | from_json).negative_controls_verified is sameas true
       - fedora_package_operations_authorised is sameas false
       - fedora_authorised_repositories | length == 0
-    fail_msg: Positive transaction test not verified; production gate remains closed.
+    fail_msg: Native transaction test not verified; production gate remains closed.

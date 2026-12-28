@@ -1,5 +1,5 @@
 ---
-- name: Explicit positive DNF yum and RPM transaction test qualification
+- name: Explicit DNF yum and RPM transaction test qualification
   hosts: fedora
   gather_facts: true
   tasks:
@@ -23,7 +23,7 @@
         tasks_from: validate.yml
       when: not ansible_check_mode
 
-    - name: Execute explicit positive test transaction qualification
+    - name: Execute explicit positive and negative test transaction qualification
       ansible.builtin.include_role:
         name: fedora_package_trust
         tasks_from: positive_transaction_probe.yml

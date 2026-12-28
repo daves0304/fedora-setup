@@ -69,10 +69,17 @@ class TransactionTests(unittest.TestCase):
             self.assertFalse(probe.probe({})["verified"])
             run.assert_not_called()
 
-    def exercise_probe(self, repo_drift=False):
+    def exercise_probe(self, repo_drift=False, with_negatives=False, unexpected_accept=False):
         fp = "a" * 40
         payload = {"fixture": self.fixture(), "allowed_fingerprints": [fp],
                    "specimen_fingerprints": [fp]}
+        if with_negatives:
+            payload["negatives"] = {}
+            payload["unapproved_fingerprint"] = "b" * 40
+            for case in probe.NEGATIVE_CASES:
+                data = case.encode()
+                payload["negatives"][case] = dict(self.fixture(),
+                    data=base64.b64encode(data).decode(), sha256=hashlib.sha256(data).hexdigest())
         calls = []
         before = (["base-1"], [fp + " test public key"], [fp])
 
@@ -83,6 +90,10 @@ class TransactionTests(unittest.TestCase):
             if "-q" in args:
                 return CompletedProcess(args, 1, "package hello is not installed\n", "")
             if "--checksig" in args:
+                case = Path(args[-1]).parent.name
+                if case in probe.NEGATIVE_CASES:
+                    verdict = "DIGESTS signatures NOT OK" if case == "tampered" else "digests SIGNATURES NOT OK"
+                    return CompletedProcess(args, 1, args[-1] + ": " + verdict + "\n", "")
                 return CompletedProcess(args, 0, args[-1] + ": digests signatures OK\n", "")
             if "--dump-main-config" in args:
                 return CompletedProcess(args, 0, "pkg_gpgcheck = 1\nlocalpkg_gpgcheck = 1\ntsflags = test\n", "")
@@ -91,9 +102,12 @@ class TransactionTests(unittest.TestCase):
             if "install" in args:
                 self.assertIn("--setopt=tsflags=test", args)
                 self.assertIn("--disable-repo=*", args)
-                return CompletedProcess(args, 0, "Transaction Summary\nhello\n", "")
-            self.assertIn("--test", args)
-            return CompletedProcess(args, 0, "", "")
+            else:
+                self.assertIn("--test", args)
+            case = Path(args[-1]).parent.name
+            if case in probe.NEGATIVE_CASES and not unexpected_accept:
+                return CompletedProcess(args, 1, "", "digest: BAD" if case == "tampered" else "GPG check FAILED")
+            return CompletedProcess(args, 0, "Transaction Summary\nhello\n", "")
 
         with tempfile.TemporaryDirectory() as work:
             # All operating-system paths, privilege and lock operations are simulated.
@@ -106,17 +120,44 @@ class TransactionTests(unittest.TestCase):
                     probe.tempfile, "TemporaryDirectory", return_value=nullcontext(work)), patch.object(
                     probe, "snapshot", return_value=before), patch.object(probe, "run", side_effect=run):
                 result = probe.probe(payload)
-                self.assertEqual(result["verified"], not repo_drift)
+                self.assertEqual(result["verified"], not (repo_drift or unexpected_accept))
                 self.assertTrue(result["installed_packages_unchanged"])
                 close.assert_called_once_with(4)
                 transactions = [a for a in calls if "install" in a or "--install" in a]
-                self.assertEqual(len(transactions), 0 if repo_drift else 3)
+                self.assertEqual(len(transactions), 0 if repo_drift else
+                                 (4 if unexpected_accept else (12 if with_negatives else 3)))
+                if with_negatives and not unexpected_accept:
+                    self.assertTrue(result["negative_controls_verified"])
+                    self.assertEqual(len(result["negative_results"]), 3)
+                if unexpected_accept:
+                    self.assertEqual(result["negative_results"]["unsigned"]["dnf"]["verdict"], "unrecognised")
 
     def test_mocked_all_positive_tests(self):
         self.exercise_probe()
 
     def test_repo_drift_prevents_native_transaction(self):
         self.exercise_probe(repo_drift=True)
+
+    def test_mocked_negative_transactions(self):
+        self.exercise_probe(with_negatives=True)
+
+    def test_negative_acceptance_fails_closed(self):
+        self.exercise_probe(with_negatives=True, unexpected_accept=True)
+
+    def test_native_signature_rejection_messages(self):
+        for detail in ("GPG check FAILED", "Header RSA Signature: NOKEY", "error: no signature",
+                       "package is not signed", "Signature verification failed", "Public key not installed"):
+            self.assertEqual(probe.negative_verdict(CompletedProcess([], 1, "", detail)), "signature_rejected")
+
+    def test_native_digest_rejection_messages(self):
+        for detail in ("Payload SHA256 digest: BAD", "checksum mismatch", "digest verification failed"):
+            self.assertEqual(probe.negative_verdict(CompletedProcess([], 1, "", detail)), "digest_rejected")
+
+    def test_noncryptographic_failure_not_a_pass(self):
+        for code, output in ((1, "Permission denied"), (1, "dependency resolution failed"),
+                             (1, "Repository not available"), (0, "GPG check FAILED"),
+                             (255, "signature verification failed"), (-9, "NOKEY")):
+            self.assertEqual(probe.negative_verdict(CompletedProcess([], code, "", output)), "unrecognised")
 
     def test_native_child_inherits_shared_fd(self):
         with patch.object(probe.subprocess, "run") as run:
