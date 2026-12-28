@@ -50,3 +50,7 @@ P1 is a static YAML-policy check; it does not prove arbitrary executable code is
 | --- | --- | --- |
 | test_provider_capabilities / CapabilityTests | Runtime tolerates missing optional qualification tools; qualification requires yum/native signing; missing native tools/bindings and incompatible callable surface; version/alias/platform/interpreter refusal; release key and installed key policy; empty key query stops before rpmkeys; strict version/fingerprint parsing, no remote release key inspection | Capability test C1; live runtime/qualification and minimal-host tests separate |
 
+
+| Test module / class | Assertions covered | Evidence |
+| --- | --- | --- |
+| test_dependency_plan / PlanTests | Exact key snapshots, reject invalid publisher/source, dependency identities and checksum, install-only actions, reject excluded repo/signature disabled, count/group/problem/duplicate/empty plans, effective repo binding, cache-only/no transaction calls, root and real temporary flock contention/release, state drift | Package dependency plan P2; actual target solver/API behavior separate |

@@ -1,0 +1,231 @@
+"""Plan qualification tests using synthetic transactions and a real temporary flock."""
+import base64
+import fcntl
+import hashlib
+import importlib.util
+from pathlib import Path
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "dependency_plan", ROOT / "roles/fedora_package_trust/files/dependency_plan.py")
+PLAN = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PLAN)
+FP = "a" * 40
+DIGEST = "b" * 64
+
+
+def payload():
+    data = b"key fixture"
+    fixture = {"fingerprints": [FP], "key_data": base64.b64encode(data).decode(),
+               "sha256": hashlib.sha256(data).hexdigest()}
+    return {"snapshots": {"fedora": fixture, "updates": fixture, "google-chrome": fixture},
+            "sources": {"fedora": "file:///key", "updates": "file:///key"},
+            "allowed_fingerprints": [FP], "release_fingerprints": [FP],
+            "release": "45", "architecture": "x86_64"}
+
+
+def binding():
+    return {"fedora": {"source": "file:///key", "uri": "file:///snapshot",
+                       "key_sha256": DIGEST, "fingerprints": [FP]}}
+
+
+def item(name="hello", repo="fedora", action=1, check=True, algorithm="sha256", digest=DIGEST,
+         installed=False, nevra=None, size=123):
+    checksum = SimpleNamespace(get_type_str=lambda: algorithm, get_checksum=lambda: digest)
+    pkg = SimpleNamespace(get_name=lambda: name,
+                          get_full_nevra=lambda: nevra or name + "-0:1.2-3.fc45.x86_64",
+                          get_repo_id=lambda: repo, is_pkg_gpgcheck_enabled=lambda: check,
+                          is_installed=lambda: installed, get_checksum=lambda: checksum,
+                          get_download_size=lambda: size)
+    return SimpleNamespace(get_package=lambda: pkg, get_action=lambda: action)
+
+
+def transaction(items, problems=0, count=None, groups=()):
+    return SimpleNamespace(get_problems=lambda: problems, get_transaction_groups=lambda: groups,
+                           get_transaction_environments=lambda: [], get_transaction_modules=lambda: [],
+                           get_transaction_packages=lambda: items,
+                           get_transaction_packages_count=lambda: len(items) if count is None else count)
+
+
+class PlanTests(unittest.TestCase):
+    def test_only_verified_fedora_snapshots_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = PLAN.validated_snapshots(payload(), directory)
+            self.assertEqual(set(result), {"fedora", "updates"})
+            self.assertEqual(Path(directory, "fedora.key").read_bytes(), b"key fixture")
+            self.assertEqual(Path(directory, "fedora.key").stat().st_mode & 0o777, 0o600)
+
+    def test_bad_snapshot_fails(self):
+        for modification in ("missing", "digest", "publisher", "source"):
+            data = payload()
+            if modification == "missing":
+                del data["snapshots"]["fedora"]
+            elif modification == "digest":
+                data["snapshots"]["fedora"]["sha256"] = "0" * 64
+            elif modification == "publisher":
+                data["snapshots"]["fedora"]["fingerprints"] = ["c" * 40]
+            else:
+                data["sources"]["fedora"] = "https://example.test/key"
+            with self.subTest(modification=modification), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.validated_snapshots(data, directory)
+
+    def test_install_plan_records_every_dependency(self):
+        result = PLAN.records(transaction([item(), item(name="dependency")]), 1, 0, binding())
+        self.assertEqual([p["name"] for p in result], ["dependency", "hello"])
+        self.assertTrue(all(p["metadata_checksum"] == DIGEST and
+                            p["publisher_fingerprints"] == [FP] for p in result))
+
+    def test_fail_closed_on_package_violation(self):
+        for bad in (item(action=2), item(repo="rpmfusion"), item(check=False),
+                    item(installed=True), item(algorithm="sha1", digest="a" * 40),
+                    item(digest="broken"), item(nevra="hello-1.2-3.x86_64"), item(size=0)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.records(transaction([bad]), 1, 0, binding())
+
+    def test_fail_closed_on_transaction_violation(self):
+        for bad in (transaction([]), transaction([item(name="not-hello")]),
+                    transaction([item(), item()]), transaction([item()], problems=1),
+                    transaction([item()], count=2), transaction([item()], groups=["group"])):
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.records(bad, 1, 0, binding())
+
+    def test_repository_restriction_and_binding(self):
+        class Repo:
+            def __init__(self, ident):
+                self.ident, self.enabled, self.strategy = ident, True, 0
+                self.conf = SimpleNamespace(pkg_gpgcheck=True, gpgkey=["file:///key"],
+                                            auto_import_local_keys=True, skip_if_unavailable=True)
+            def get_id(self): return self.ident
+            def is_enabled(self): return self.enabled
+            def disable(self): self.enabled = False
+            def get_config(self): return self.conf
+            def set_callbacks(self, value): self.callback = value
+            def set_sync_strategy(self, value): self.strategy = value
+            def get_sync_strategy(self): return self.strategy
+
+        selected, excluded = Repo("fedora"), Repo("rpmfusion")
+        api = SimpleNamespace(RepoCallbacks=object, RepoCallbacksUniquePtr=lambda x: x,
+                              Repo=SimpleNamespace(SyncStrategy_ONLY_CACHE=9))
+        with patch.object(PLAN, "current_available", return_value=[selected, excluded]):
+            PLAN.restrict_repos(None, api, binding())
+            self.assertTrue(selected.enabled)
+            self.assertFalse(excluded.enabled)
+            self.assertFalse(selected.callback.repokey_import(None))
+            self.assertEqual(selected.conf.gpgkey, ["file:///snapshot"])
+            self.assertFalse(selected.conf.auto_import_local_keys)
+            self.assertFalse(selected.conf.skip_if_unavailable)
+            self.assertEqual(selected.strategy, 9)
+            selected.conf.gpgkey = ["file:///wrong"]
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.restrict_repos(None, api, binding())
+
+    def test_solver_api_uses_cache_only_and_never_downloads_or_executes(self):
+        conf = SimpleNamespace(installroot="/", pkg_gpgcheck=True, localpkg_gpgcheck=True)
+        base = Mock()
+        base.get_config.return_value = conf
+        base.get_vars.return_value.get_value.side_effect = {"releasever": "45", "arch": "x86_64"}.__getitem__
+        base.lock_system_repo.return_value = True
+        goal = Mock()
+        goal.get_allow_erasing.return_value = False
+        plan = transaction([item()])
+        plan.download = Mock()
+        plan.run = Mock()
+        plan.test = Mock()
+        goal.resolve.return_value = plan
+        base_api = SimpleNamespace(Base=lambda: base, Goal=lambda _: goal, GoalProblem_NO_PROBLEM=0)
+        repo_api = SimpleNamespace()
+        txn_api = SimpleNamespace(TransactionItemAction_INSTALL=1)
+        utils_api = SimpleNamespace(LockAccess_READ=1, LockBlocking_NON_BLOCKING=2)
+        package = SimpleNamespace(base=base_api, repo=repo_api, transaction=txn_api, utils=utils_api)
+        modules = {"libdnf5": package, "libdnf5.base": base_api, "libdnf5.repo": repo_api,
+                   "libdnf5.transaction": txn_api, "libdnf5.utils": utils_api}
+        repo = Mock()
+        repo.get_id.return_value = "fedora"
+        repo.is_enabled.return_value = True
+        with patch.dict(sys.modules, modules), patch.object(PLAN, "restrict_repos", return_value=[]), \
+             patch.object(PLAN, "current_available", return_value=[repo]):
+            answer = PLAN.resolve(payload(), binding(), {})
+        self.assertEqual(answer[0]["name"], "hello")
+        self.assertEqual(conf.cacheonly, "all")
+        self.assertFalse(conf.plugins)
+        self.assertFalse(conf.assumeyes)
+        self.assertTrue(conf.assumeno)
+        base.lock_system_repo.assert_called_once_with(1, 2)
+        base.unlock_system_repo.assert_called_once()
+        goal.set_allow_erasing.assert_called_once_with(False)
+        goal.add_rpm_install.assert_called_once_with("hello")
+        plan.download.assert_not_called()
+        plan.run.assert_not_called()
+        plan.test.assert_not_called()
+
+    def test_root_refusal_before_lock(self):
+        with patch.object(PLAN.os, "geteuid", return_value=1000), patch.object(PLAN.os, "open") as op:
+            answer = PLAN.probe(payload())
+            self.assertFalse(answer["verified"])
+            op.assert_not_called()
+
+    def test_plan_state_and_lock_lifetime(self):
+        before = (["base-0:1-1.fc45.x86_64"], [FP + " test public key"], [FP])
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "shared.lock")
+            def run_resolve(p, b, r):
+                with open(path, "r+") as handle:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return PLAN.records(transaction([item()]), 1, 0, b)
+
+            # The fixture uses the actual local non-root owner, simulate root stat only.
+            real_fstat = os.fstat
+            def root_stat(fd):
+                info = list(real_fstat(fd))
+                info[4] = 0
+                return os.stat_result(info)
+
+            with patch.object(PLAN, "LOCK", path), patch.object(PLAN.os, "geteuid", return_value=0), \
+                 patch.object(PLAN.os, "fstat", side_effect=root_stat), \
+                 patch.object(PLAN, "snapshot", side_effect=[before, before]), \
+                 patch.object(PLAN, "resolve", side_effect=run_resolve):
+                answer = PLAN.probe(payload())
+            self.assertTrue(answer["verified"], answer)
+            self.assertEqual(answer["authorization"], "closed")
+            self.assertTrue(answer["installed_state_unchanged"])
+            with open(path, "r+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            with patch.object(PLAN, "LOCK", path), patch.object(PLAN.os, "geteuid", return_value=0), \
+                 patch.object(PLAN.os, "fstat", side_effect=root_stat), \
+                 patch.object(PLAN, "snapshot", side_effect=[before, ([], [], []), ([], [], [])]), \
+                 patch.object(PLAN, "resolve", side_effect=run_resolve):
+                answer = PLAN.probe(payload())
+            self.assertFalse(answer["verified"])
+            self.assertFalse(answer["installed_state_unchanged"])
+
+    def test_contention_stops_before_probing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "shared.lock")
+            with open(path, "w+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                real_fstat = os.fstat
+                def root_stat(fd):
+                    info = list(real_fstat(fd))
+                    info[4] = 0
+                    return os.stat_result(info)
+                with patch.object(PLAN, "LOCK", path), patch.object(PLAN.os, "geteuid", return_value=0), \
+                     patch.object(PLAN.os, "fstat", side_effect=root_stat), \
+                     patch.object(PLAN, "snapshot") as snapshot:
+                    result = PLAN.probe(payload())
+                self.assertFalse(result["verified"])
+                self.assertFalse(result["lock_acquired"])
+                snapshot.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

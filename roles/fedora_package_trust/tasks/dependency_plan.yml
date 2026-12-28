@@ -1,0 +1,43 @@
+---
+- name: Resolve restricted cached package plan without installation
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - --kill-after=10s
+      - 180s
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+    stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture']} | to_json }}"
+  environment:
+    LC_ALL: C
+  register: fedora_dependency_plan_result
+  no_log: true
+  changed_when: false
+  failed_when: false
+
+- name: Require plan probe returned a report
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_dependency_plan_result.rc == 0
+      - fedora_dependency_plan_result.stdout | length > 0
+    fail_msg: "BLOCKED: cached dependency probe could not return a result; gate remains closed."
+
+- name: Report safe dependency plan and state comparison
+  ansible.builtin.debug:
+    msg: "{{ fedora_dependency_plan_result.stdout | from_json }}"
+
+- name: Require verified install-only plan and unchanged live state
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_dependency_plan_result.stdout | from_json).verified is sameas true
+      - (fedora_dependency_plan_result.stdout | from_json).installed_state_unchanged is sameas true
+      - (fedora_dependency_plan_result.stdout | from_json).authorization == 'closed'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+    fail_msg: "BLOCKED: dependency plan not qualified; gate remains closed."
