@@ -197,7 +197,7 @@ def qualify_negative_signatures(root, trusted, empty, expected, specimen_data, r
         require(report["test_agent_stopped"], "Temporary GnuPG agent cleanup failed")
 
 
-def probe(snapshot):
+def probe(snapshot, export_positive=False):
     report = {"verified": False, "stage": "initialisation"}
     host_before = None
     package_before = None
@@ -325,8 +325,14 @@ def probe(snapshot):
                 report["installed_package_unchanged"] = False
             if not report["installed_package_unchanged"]:
                 report.update(verified=False, error="Installed specimen comparison failed")
+    if export_positive and report["verified"]:
+        report["transaction_fixture"] = {
+            "name": report["package"], "sha256": report["sha256"],
+            "data": base64.b64encode(specimen_data).decode("ascii")}
     return report
 
 
 if __name__ == "__main__":
-    print(json.dumps(probe(json.load(sys.stdin))))
+    if sys.argv[1:] not in ([], ["--positive-transaction-fixture"]):
+        sys.exit("Unsupported qualification mode")
+    print(json.dumps(probe(json.load(sys.stdin), bool(sys.argv[1:]))))

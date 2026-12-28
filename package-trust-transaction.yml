@@ -1,0 +1,30 @@
+---
+- name: Explicit positive DNF yum and RPM transaction test qualification
+  hosts: fedora
+  gather_facts: true
+  tasks:
+    - name: Require mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+
+    - name: Initialise closed package operation gate
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: initialise.yml
+
+    - name: Report check mode boundary
+      ansible.builtin.debug:
+        msg: "CHECK: no specimen downloads or native test transactions; gate closed."
+      when: ansible_check_mode
+
+    - name: Verify current publisher candidates
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: validate.yml
+      when: not ansible_check_mode
+
+    - name: Execute explicit positive test transaction qualification
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: positive_transaction_probe.yml
+      when: not ansible_check_mode
