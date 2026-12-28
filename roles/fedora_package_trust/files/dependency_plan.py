@@ -521,6 +521,165 @@ def acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, f
     result["artifacts"] = sorted(reports, key=lambda record: record["nevra"])
     result["artifact_count"] = len(reports)
     result["artifacts_verified"] = True
+    return [(record, path) for _, record, _, path in targets]
+
+
+def validate_local_test_plan(transaction, base, base_api, repo_api, transaction_api, staged, result):
+    """Prove the test consumes the exact original signed local files and reasons."""
+    require(transaction.get_problems() == base_api.GoalProblem_NO_PROBLEM,
+            "Local test resolution reported problems")
+    require(action_count(transaction.get_transaction_groups()) == 0 and
+            action_count(transaction.get_transaction_environments()) == 0,
+            "Local test has group or environment actions")
+    modules = transaction.get_transaction_modules()
+    count = action_count(modules)
+    result["local_test_module_count"] = count
+    result["local_test_module_binding"] = type(modules).__name__
+    if count is None:
+        require(type(modules).__name__ == "SwigPyObject" and
+                result.get("module_witness_build_reviewed") is True,
+                "Local test module actions not inspectable")
+        verify_module_witness(base, base_api, result.setdefault("local_test_witness", {}))
+    else:
+        require(count == 0, "Local test has module actions")
+
+    expected = {record["nevra"]: (record, path, reason) for record, path, reason in staged}
+    require(len(expected) == len(staged) > 0, "Invalid exact local artifact set")
+    entries = []
+    seen = set()
+    for item in transaction.get_transaction_packages():
+        pkg = item.get_package()
+        ident = pkg.get_full_nevra()
+        require(ident in expected and ident not in seen and
+                item.get_action() == transaction_api.TransactionItemAction_INSTALL,
+                "Unexpected local transaction package or action")
+        record, path, reason = expected[ident]
+        require(item.get_reason() == reason, "Local transaction install reason differs")
+        repo = pkg.get_repo()
+        conf = repo.get_config()
+        require(repo.get_type() == repo_api.Repo.Type_COMMANDLINE and
+                not list(conf.gpgkey) and not conf.auto_import_local_keys and
+                pkg.is_pkg_gpgcheck_enabled() and not pkg.is_installed() and
+                pkg.get_name() == record["name"] and pkg.get_package_path() == str(path),
+                "Local transaction does not use the exact signature-checked file")
+        checksum = pkg.get_checksum()
+        require(checksum.get_type_str().lower() == "sha256" and
+                checksum.get_checksum().lower() == artifact_digests(path, record),
+                "Local solver checksum differs from staged artifact")
+        entries.append({"nevra": ident, "action": "install", "reason_matches": True,
+                        "exact_local_file": True, "sha256": checksum.get_checksum().lower()})
+        seen.add(ident)
+    require(seen == set(expected) and len(entries) == transaction.get_transaction_packages_count()
+            and transaction.empty() is False, "Local transaction coverage differs")
+    result["local_test_plan"] = sorted(entries, key=lambda x: x["nevra"])
+
+
+def require_live_artifacts(staged, fd):
+    native = inspect_native(["/usr/bin/rpm", "--eval",
+                             "%{_pkgverify_level}\n%{_pkgverify_flags}\n%{_vsflags_install}"], fd)
+    require(native.returncode == 0 and native.stdout.splitlines() ==
+            ["all", "0x20100", "0xf0000"], "Native RPM verification policy differs")
+    for record, path, _ in staged:
+        artifact_digests(path, record)
+        checked = inspect_native(["/usr/bin/rpmkeys", "--define", "_pkgverify_level all",
+                                  "--define", "_pkgverify_flags 0x0", "--checksig", str(path)], fd)
+        require(checked.returncode == 0 and checked.stdout.splitlines() ==
+                [str(path) + ": digests signatures OK"],
+                "Exact local RPM not verified by existing live keyring")
+
+
+def qualify_local_transaction(payload, root, staged, before, fd, result):
+    """A fresh local-only Base and write lock, using only Transaction.test()."""
+    import libdnf5.base as base_api
+    import libdnf5.repo as repo_api
+    import libdnf5.transaction as transaction_api
+    import libdnf5.utils as utils_api
+
+    require(result.get("module_witness_build_reviewed") is True and
+            result.get("artifacts_verified") is True and staged,
+            "Local transaction test requires reviewed build and verified staged artifacts")
+    result["stage"] = "compare live state before native local test"
+    require(snapshot(fd) == before, "Installed state changed between plan and local test")
+    paths = []
+    for record, path, _ in staged:
+        require(path.is_absolute() and path.parent.parent == root and path.suffix == ".rpm",
+                "Invalid local test artifact path")
+        artifact_digests(path, record)
+        paths.append(str(path))
+    require(len(set(paths)) == len(paths), "Duplicate local test artifact path")
+
+    result["stage"] = "configure local-only native test"
+    base = base_api.Base()
+    base.load_config()
+    conf = base.get_config()
+    require(conf.installroot == "/" and conf.pkg_gpgcheck and conf.localpkg_gpgcheck and
+            not list(conf.tsflags) and not conf.skip_system_repo_lock,
+            "Existing global signature or transaction policy differs")
+    settings = {"plugins": False, "cacheonly": "all", "assumeyes": False, "assumeno": True,
+                "auto_import_local_keys": False, "skip_unavailable": False, "skip_broken": False,
+                "allow_downgrade": False, "skip_system_repo_lock": False,
+                "cachedir": str(root / "local-test-cache")}
+    for name, value in settings.items():
+        setattr(conf, name, value)
+    conf.tsflags = ["test"]
+    base.setup()
+    require(all(getattr(conf, name) == value for name, value in settings.items()) and
+            list(conf.tsflags) == ["test"] and conf.pkg_gpgcheck and conf.localpkg_gpgcheck and
+            conf.installroot == "/" and base.get_vars().get_value("releasever") == payload["release"] and
+            base.get_vars().get_value("arch") == payload["architecture"],
+            "Effective local test configuration differs")
+    sack = base.get_repo_sack()
+    # Deliberately do not create any configured/remote repos.
+    require(not current_available(base, repo_api), "Available repositories present in local test")
+    result["stage"] = "native system repository write lock for test"
+    require(base.lock_system_repo(utils_api.LockAccess_WRITE, utils_api.LockBlocking_NON_BLOCKING),
+            "Native write lock unavailable for local transaction test")
+    try:
+        result["native_test_write_lock_acquired"] = True
+        require(snapshot(fd) == before, "Installed state changed before locked local test")
+        require_live_artifacts(staged, fd)
+        result["stage"] = "load installed state and exact local RPMs"
+        sack.load_repos(repo_api.Repo.Type_SYSTEM)
+        # Paths are absolute private files, never URLs. Ignore the binding's
+        # map response; validate exact package objects in the resolved goal.
+        sack.add_cmdline_packages(paths, True)
+        require(sack.has_cmdline_repo() and not current_available(base, repo_api),
+                "Unexpected local test repository state")
+        goal = base_api.Goal(base)
+        goal.set_allow_erasing(False)
+        require(not goal.get_allow_erasing(), "Local solver allows erasing")
+        # Only hello is requested. The same verified info dependency must
+        # be chosen from the command-line repo with the original reason.
+        goal.add_rpm_install(SPECIMEN)
+        local = goal.resolve()
+        result["stage"] = "validate exact local transaction"
+        validate_local_test_plan(local, base, base_api, repo_api, transaction_api, staged, result)
+        require(not current_available(base, repo_api) and list(conf.tsflags) == ["test"] and
+                conf.pkg_gpgcheck and conf.localpkg_gpgcheck and not conf.auto_import_local_keys and
+                not conf.plugins and conf.cacheonly == "all",
+                "Local test signature or test-only configuration changed")
+        result["local_test_available_repositories"] = []
+        result["local_test_flags"] = list(conf.tsflags)
+        require(snapshot(fd) == before, "Installed state changed before transaction test")
+        require_live_artifacts(staged, fd)
+        result["stage"] = "execute native RPM transaction TEST ONLY"
+        result["native_transaction_test_called"] = True
+        outcome = local.test()
+        result["native_transaction_test_success"] = (
+            outcome == base_api.Transaction.TransactionRunResult_SUCCESS)
+        result["native_transaction_test_result"] = outcome if type(outcome) is int else None
+        result["native_transaction_problem_count"] = action_count(local.get_transaction_problems())
+        result["native_signature_problem_count"] = action_count(local.get_gpg_signature_problems())
+        require(result["native_transaction_test_success"] is True and
+                result["native_transaction_problem_count"] == 0 and
+                result["native_signature_problem_count"] == 0,
+                "Native transaction test did not establish success without signature problems")
+        result["stage"] = "verify unchanged live state after transaction test"
+        require(snapshot(fd) == before, "Installed package or key identity changed in local test")
+        require_live_artifacts(staged, fd)
+        result["local_test_verified"] = True
+    finally:
+        base.unlock_system_repo()
 
 
 def resolve(payload, bindings, result, *, module_witness_build=False, artifact_context=None):
@@ -575,22 +734,27 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
                        module_witness=witness if module_witness_build else None)
         result["repositories"] = sorted(bindings)
         if artifact_context is not None:
-            root, fd = artifact_context
+            root, fd, staged = artifact_context
             # In this candidate path, keep the exact native transaction in
             # scope until every private artifact has been verified.
-            acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, fd, result)
+            artifacts = acquire_exact_artifacts(base, repo_api, transaction, plan, bindings, root, fd, result)
+            if staged is not None:
+                reasons = {item.get_package().get_full_nevra(): item.get_reason()
+                           for item in transaction.get_transaction_packages()}
+                staged.extend((record, path, reasons[record["nevra"]]) for record, path in artifacts)
         return plan
     finally:
         base.unlock_system_repo()
 
 
-def probe(payload, *, acquire=False):
+def probe(payload, *, acquire=False, test=False):
     result = {"verified": False, "authorization": "closed", "stage": "initialisation",
               "specimen": SPECIMEN, "metadata_only": not acquire, "lock_acquired": False,
               "native_lock_acquired": False, "installed_state_unchanged": False}
     fd = None
     before = None
     try:
+        require(not test or acquire, "Local transaction test requires artifact qualification")
         require(os.geteuid() == 0, "Root required for protected plan")
         result["stage"] = "shared maintenance lock"
         fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
@@ -615,11 +779,15 @@ def probe(payload, *, acquire=False):
                                                            payload["architecture"])
             result["module_witness_build_reviewed"] = witness_build
             options = {"module_witness_build": witness_build}
+            staged = [] if test else None
             if acquire:
-                options["artifact_context"] = (Path(directory), fd)
+                options["artifact_context"] = (Path(directory), fd, staged)
             plan = resolve(payload, bindings, result, **options)
             require(not acquire or result.get("artifacts_verified") is True,
                     "Artifact verification not complete")
+            if test:
+                qualify_local_transaction(payload, Path(directory), staged, before, fd, result)
+                require(result.get("local_test_verified") is True, "Local transaction test incomplete")
         result["plan"] = plan
         result["plan_sha256"] = hashlib.sha256(
             json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -645,6 +813,8 @@ def probe(payload, *, acquire=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"]):
+    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"]):
         sys.exit("Unsupported qualification mode")
-    print(json.dumps(probe(json.load(sys.stdin), acquire=sys.argv[1:] == ["--qualify-artifacts"])))
+    print(json.dumps(probe(json.load(sys.stdin),
+                           acquire=sys.argv[1:] in (["--qualify-artifacts"], ["--qualify-install-test"]),
+                           test=sys.argv[1:] == ["--qualify-install-test"])))

@@ -492,6 +492,125 @@ class PlanTests(unittest.TestCase):
                 with self.assertRaises(PLAN.PlanError):
                     PLAN.require_download_completion(downloader, callbacks, report)
 
+    def test_local_test_plan_exact_actions_reasons_paths_and_signature(self):
+        tx = transaction([item()])
+        plan = PLAN.records(tx, 1, 0, binding())
+        record = plan[0]
+        path = Path("/private/hello.rpm")
+        action = tx.get_transaction_packages()[0]
+        pkg = action.get_package()
+        cfg = SimpleNamespace(gpgkey=[], auto_import_local_keys=False)
+        repo = SimpleNamespace(get_type=lambda: 3, get_config=lambda: cfg)
+        pkg.get_repo = lambda: repo
+        pkg.get_package_path = lambda: str(path)
+        action.get_reason = lambda: 7
+        tx.empty = lambda: False
+        base_api = SimpleNamespace(GoalProblem_NO_PROBLEM=0)
+        repo_api = SimpleNamespace(Repo=SimpleNamespace(Type_COMMANDLINE=3))
+        txn_api = SimpleNamespace(TransactionItemAction_INSTALL=1)
+        with patch.object(PLAN, "artifact_digests", return_value=DIGEST):
+            result = {}
+            PLAN.validate_local_test_plan(tx, None, base_api, repo_api, txn_api,
+                                          [(record, path, 7)], result)
+            self.assertEqual(result["local_test_plan"][0]["sha256"], DIGEST)
+            self.assertTrue(result["local_test_plan"][0]["reason_matches"])
+            for reason, local_path, gpgkey, auto_import, action_value in (
+                    (1, path, [], False, 1), (7, Path("/other.rpm"), [], False, 1),
+                    (7, path, ["file:///key"], False, 1), (7, path, [], True, 1),
+                    (7, path, [], False, 2)):
+                with self.subTest(reason=reason, local_path=local_path, gpgkey=gpgkey,
+                                  auto_import=auto_import, action=action_value):
+                    action.get_reason = lambda: reason
+                    pkg.get_package_path = lambda: str(local_path)
+                    cfg.gpgkey = gpgkey
+                    cfg.auto_import_local_keys = auto_import
+                    action.get_action = lambda: action_value
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.validate_local_test_plan(tx, None, base_api, repo_api, txn_api,
+                                                      [(record, path, 7)], {})
+
+    def test_live_test_requires_existing_key_and_strict_rpm_policy(self):
+        record = PLAN.records(transaction([item()]), 1, 0, binding())[0]
+        path = Path("/private/hello.rpm")
+        good_policy = SimpleNamespace(returncode=0, stdout="all\\n0x20100\\n0xf0000\\n")
+        # Use real lines in the mocked native result.
+        good_policy.stdout = good_policy.stdout.replace("\\n", "\n")
+        good_check = SimpleNamespace(returncode=0, stdout=str(path) + ": digests signatures OK\n")
+        bad_check = SimpleNamespace(returncode=1, stdout=str(path) + ": digests SIGNATURES NOT OK\n")
+        with patch.object(PLAN, "artifact_digests", return_value=DIGEST):
+            with patch.object(PLAN, "inspect_native", side_effect=[good_policy, good_check]) as run:
+                PLAN.require_live_artifacts([(record, path, 7)], 3)
+                self.assertIn("--checksig", run.call_args.args[0])
+                self.assertNotIn("--import", run.call_args.args[0])
+            with patch.object(PLAN, "inspect_native", side_effect=[good_policy, bad_check]):
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.require_live_artifacts([(record, path, 7)], 3)
+            with patch.object(PLAN, "inspect_native", return_value=SimpleNamespace(returncode=0, stdout="none\n")):
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.require_live_artifacts([(record, path, 7)], 3)
+
+    def test_local_transaction_native_test_only_under_write_lock(self):
+        record = PLAN.records(transaction([item()]), 1, 0, binding())[0]
+        before = (["base-0:1-1.fc45.x86_64"], [FP + " public key"], [FP])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "artifact-0" / "hello.rpm"
+            artifact.parent.mkdir()
+            staged = [(record, artifact, 7)]
+            for outcome in (0, 4):
+                with self.subTest(outcome=outcome):
+                    conf = SimpleNamespace(installroot="/", pkg_gpgcheck=True, localpkg_gpgcheck=True,
+                                           tsflags=[], skip_system_repo_lock=False)
+                    base = Mock()
+                    base.get_config.return_value = conf
+                    base.get_vars.return_value.get_value.side_effect = {"releasever": "45", "arch": "x86_64"}.__getitem__
+                    base.lock_system_repo.return_value = True
+                    sack = base.get_repo_sack.return_value
+                    sack.has_cmdline_repo.return_value = True
+                    goal = Mock()
+                    goal.get_allow_erasing.return_value = False
+                    local = goal.resolve.return_value
+                    local.get_transaction_problems.return_value = []
+                    local.get_gpg_signature_problems.return_value = []
+                    def native_test():
+                        base.lock_system_repo.assert_called_once_with(1, 2)
+                        base.unlock_system_repo.assert_not_called()
+                        self.assertEqual(conf.tsflags, ["test"])
+                        self.assertFalse(conf.plugins)
+                        return outcome
+
+                    local.test.side_effect = native_test
+                    base_api = SimpleNamespace(Base=lambda: base, Goal=lambda _: goal,
+                                               Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0))
+                    repo_api = SimpleNamespace(Repo=SimpleNamespace(Type_SYSTEM=5))
+                    txn_api = SimpleNamespace()
+                    utils_api = SimpleNamespace(LockAccess_WRITE=1, LockBlocking_NON_BLOCKING=2)
+                    package = SimpleNamespace(base=base_api, repo=repo_api, transaction=txn_api, utils=utils_api)
+                    modules = {"libdnf5": package, "libdnf5.base": base_api, "libdnf5.repo": repo_api,
+                               "libdnf5.transaction": txn_api, "libdnf5.utils": utils_api}
+                    result = {"module_witness_build_reviewed": True, "artifacts_verified": True}
+                    with patch.dict(sys.modules, modules), \
+                         patch.object(PLAN, "snapshot", return_value=before), \
+                         patch.object(PLAN, "artifact_digests", return_value=DIGEST), \
+                         patch.object(PLAN, "current_available", return_value=[]), \
+                         patch.object(PLAN, "require_live_artifacts"), \
+                         patch.object(PLAN, "validate_local_test_plan"):
+                        if outcome == 0:
+                            PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result)
+                            self.assertTrue(result["local_test_verified"])
+                        else:
+                            with self.assertRaises(PLAN.PlanError):
+                                PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result)
+                            self.assertNotIn("local_test_verified", result)
+                    sack.create_repos_from_system_configuration.assert_not_called()
+                    sack.load_repos.assert_called_once_with(5)
+                    sack.add_cmdline_packages.assert_called_once_with([str(artifact)], True)
+                    goal.add_rpm_install.assert_called_once_with("hello")
+                    local.test.assert_called_once_with()
+                    local.run.assert_not_called()
+                    local.download.assert_not_called()
+                    base.unlock_system_repo.assert_called_once_with()
+
     def test_root_refusal_before_lock(self):
         with patch.object(PLAN.os, "geteuid", return_value=1000), patch.object(PLAN.os, "open") as op:
             answer = PLAN.probe(payload())

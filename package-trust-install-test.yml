@@ -1,0 +1,39 @@
+---
+- name: Qualify exact Fedora local RPM transaction test
+  hosts: fedora
+  gather_facts: true
+  vars:
+    fedora_provider_capability_profile: runtime
+    fedora_package_trust_artifact_qualification: true
+    fedora_package_trust_install_test_qualification: true
+  tasks:
+    - name: Initialise closed package operation gate
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: initialise.yml
+
+    - name: Require mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+
+    - name: Inspect candidate provider capabilities
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: provider_capabilities.yml
+
+    - name: Report check-mode boundary
+      ansible.builtin.debug:
+        msg: "CHECK: publisher acquisition, cached dependency resolution, RPM acquisition and native transaction test skipped; gate closed."
+      when: ansible_check_mode
+
+    - name: Verify publisher candidates
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: validate.yml
+      when: not ansible_check_mode
+
+    - name: Qualify exact local RPM transaction test without installation
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: dependency_plan.yml
+      when: not ansible_check_mode
