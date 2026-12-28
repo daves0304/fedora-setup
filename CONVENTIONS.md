@@ -43,6 +43,17 @@ Use independent purpose and operating-system classifications with combined group
 
 Use Ansible for managed state changes. Manual commands are for discovery, diagnostics and independent verification; necessary operator interventions require explicit agreement and documentation. Test the actual implementation rather than manually preparing the desired state. Local controller reboot is an explicit operator checkpoint.
 
+### Collection readiness
+
+Design new roles and shared utilities for later extraction into Ansible collections; do not restructure or publish a collection until its namespace, distribution and dependency policy are agreed.
+
+- Keep inventory, environment-specific policy, orchestration/playbooks and physical acceptance evidence in the deployment repository; reusable roles, plugins, argument specifications, modules/module utilities and portable tests should have explicit boundaries.
+- Use fully qualified names for built-in/external modules; declare, qualify and pin external collection dependencies. Keep current local-role names until a migration is agreed; do not invent a permanent collection namespace.
+- Define role interfaces with descriptive role-prefixed input/output names, documented types/defaults, validation (role argument specifications where practical), ownership, privilege/check-mode contract and explicit failure behavior. Do not depend on accidental variable leakage, task order outside the documented interface or a previously set global authorization fact. Security-sensitive authorizations cannot cross an invocation.
+- Use role-local templates/files and internal relative task includes; do not add hard-coded repository-root locations, sibling role filesystem walks, cross-role `role_path` assumptions or controller-side imports relying on checkout layout. Share functionality through explicit documented role/module interfaces; shared helpers should be relocatable and separately testable. Keep local vs remote execution and target-user identity explicit.
+- Treat existing cross-role source assembly and direct package operations as migration debt to address when touching the relevant interface, not a reason for a disruptive blanket rewrite. Preserve current working playbook/tag entry points with compatibility shims if needed during a future collection migration.
+- Keep focused portable regression tests with reusable code and independent deployment integration/physical acceptance tests. No publishing, naming or collection split is implied by this guideline.
+
 ### Accessible reporting
 
 Use quiet successful assertions, compact loop items and concise summaries. Report actionable failures and warnings. Gate safe diagnostic detail behind increased verbosity; protect raw configuration and credentials with no_log, including on failure. Never dump secrets even at increased verbosity.
