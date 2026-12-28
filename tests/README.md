@@ -54,3 +54,7 @@ P1 is a static YAML-policy check; it does not prove arbitrary executable code is
 | Test module / class | Assertions covered | Evidence |
 | --- | --- | --- |
 | test_dependency_plan / PlanTests | Exact key snapshots, reject invalid publisher/source, dependency identities and checksum, install-only actions, reject excluded repo/signature disabled, count/group/problem/duplicate/empty plans, effective repo binding, cache-only/no transaction calls, root and real temporary flock contention/release, state drift | Package dependency plan P2; actual target solver/API behavior separate |
+
+| test_module_witness_fixture / ModuleWitnessFixtureTests | Generated local metadata checksum/size and zero-RPM fixture, strict native bool and zero RPM/group/environment/problem checks | P2 module witness experiment; native behavior not covered by mocks |
+
+Explicit native experiment (not auto-run by unittest discovery): `/usr/bin/python3 -I -B tests/probe_module_witness.py` as a non-root user on Fedora. Synthetic local metadata only, no actual RPMs, host repos, transaction execution or authorization. Native result must be separately recorded in TESTING.md.
