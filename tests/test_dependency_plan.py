@@ -129,6 +129,62 @@ class PlanTests(unittest.TestCase):
                 PLAN.records(tx, 1, 0, binding(), report)
             self.assertEqual(report["non_rpm_action_counts"]["modules"], expected)
 
+    def test_module_witness_exact_reviewed_build(self):
+        packages = ["libdnf5-0:5.4.10.0-1.fc45.x86_64",
+                    "python3-libdnf5-0:5.4.10.0-1.fc45.x86_64",
+                    "libdnf5-cli-0:5.4.10.0-1.fc45.x86_64"]
+        self.assertTrue(PLAN.reviewed_module_witness_build(packages, "45", "x86_64"))
+        for listing, release, arch in (
+                (packages[1:], "45", "x86_64"),
+                (packages[:1], "45", "x86_64"),
+                (packages + ["libdnf5-0:5.4.10.0-2.fc45.x86_64"], "45", "x86_64"),
+                ([p.replace("-1.fc45", "-2.fc45") for p in packages], "45", "x86_64"),
+                (packages, "46", "x86_64"), (packages, "45", "aarch64")):
+            self.assertFalse(PLAN.reviewed_module_witness_build(listing, release, arch))
+
+    def test_module_witness_native_empty_and_strict_checks(self):
+        base = object()
+        for empty, problem, items, groups, allowed in (
+                (True, 0, [], [], True), (False, 0, [], [], False),
+                (1, 0, [], [], False), (True, 1, [], [], False),
+                (True, 0, [item()], [], False), (True, 0, [], ["group"], False)):
+            with self.subTest(empty=empty, problem=problem, items=items, groups=groups):
+                tx = transaction(items, problems=problem, groups=groups)
+                tx.empty = lambda: empty
+                goal = Mock()
+                goal.resolve.return_value = tx
+                api = SimpleNamespace(Goal=Mock(return_value=goal), GoalProblem_NO_PROBLEM=0)
+                report = {}
+                if allowed:
+                    PLAN.verify_module_witness(base, api, report)
+                    self.assertIs(report["module_witness"]["native_transaction_empty"], True)
+                else:
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.verify_module_witness(base, api, report)
+                api.Goal.assert_called_once_with(base)
+                self.assertEqual(goal.method_calls, [unittest.mock.call.resolve()])
+
+    def test_opaque_module_fallback_uses_native_witness_without_inventing_count(self):
+        class SwigPyObject:
+            pass
+
+        tx = transaction([item()])
+        tx.get_transaction_modules = lambda: SwigPyObject()
+        tx.empty = lambda: False
+        witness = Mock()
+        report = {}
+        self.assertEqual(len(PLAN.records(tx, 1, 0, binding(), report, module_witness=witness)), 1)
+        witness.assert_called_once_with()
+        self.assertIsNone(report["non_rpm_action_counts"]["modules"])
+        self.assertEqual(report["module_action_evidence"], "same_base_native_empty")
+        for modules, original_empty in ((object(), False), ([1], False), (SwigPyObject(), True)):
+            witness.reset_mock()
+            tx.get_transaction_modules = lambda: modules
+            tx.empty = lambda: original_empty
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.records(tx, 1, 0, binding(), {}, module_witness=witness)
+            witness.assert_not_called()
+
     def test_repository_restriction_and_binding(self):
         class Repo:
             def __init__(self, ident):
@@ -198,6 +254,52 @@ class PlanTests(unittest.TestCase):
         plan.run.assert_not_called()
         plan.test.assert_not_called()
 
+    def test_solver_same_base_witness_under_native_lock(self):
+        class SwigPyObject:
+            pass
+
+        conf = SimpleNamespace(installroot="/", pkg_gpgcheck=True, localpkg_gpgcheck=True)
+        base = Mock()
+        base.get_config.return_value = conf
+        base.get_vars.return_value.get_value.side_effect = {"releasever": "45", "arch": "x86_64"}.__getitem__
+        base.lock_system_repo.return_value = True
+        original_goal = Mock()
+        original_goal.get_allow_erasing.return_value = False
+        plan = transaction([item()])
+        plan.get_transaction_modules = lambda: SwigPyObject()
+        plan.empty = lambda: False
+        original_goal.resolve.return_value = plan
+        witness_goal = Mock()
+        witness = transaction([])
+        witness.empty = lambda: True
+
+        def resolve_witness():
+            base.lock_system_repo.assert_called_once()
+            base.unlock_system_repo.assert_not_called()
+            return witness
+
+        witness_goal.resolve.side_effect = resolve_witness
+        goal_factory = Mock(side_effect=[original_goal, witness_goal])
+        base_api = SimpleNamespace(Base=lambda: base, Goal=goal_factory, GoalProblem_NO_PROBLEM=0)
+        repo_api = SimpleNamespace()
+        txn_api = SimpleNamespace(TransactionItemAction_INSTALL=1)
+        utils_api = SimpleNamespace(LockAccess_READ=1, LockBlocking_NON_BLOCKING=2)
+        package = SimpleNamespace(base=base_api, repo=repo_api, transaction=txn_api, utils=utils_api)
+        modules = {"libdnf5": package, "libdnf5.base": base_api, "libdnf5.repo": repo_api,
+                   "libdnf5.transaction": txn_api, "libdnf5.utils": utils_api}
+        repo = Mock()
+        repo.get_id.return_value = "fedora"
+        repo.is_enabled.return_value = True
+        report = {}
+        with patch.dict(sys.modules, modules), patch.object(PLAN, "restrict_repos", return_value=[]), \
+             patch.object(PLAN, "current_available", return_value=[repo]):
+            answer = PLAN.resolve(payload(), binding(), report, module_witness_build=True)
+        self.assertEqual(answer[0]["name"], "hello")
+        self.assertEqual(goal_factory.call_args_list, [unittest.mock.call(base), unittest.mock.call(base)])
+        self.assertEqual(witness_goal.method_calls, [unittest.mock.call.resolve()])
+        self.assertEqual(report["module_action_evidence"], "same_base_native_empty")
+        base.unlock_system_repo.assert_called_once()
+
     def test_root_refusal_before_lock(self):
         with patch.object(PLAN.os, "geteuid", return_value=1000), patch.object(PLAN.os, "open") as op:
             answer = PLAN.probe(payload())
@@ -208,7 +310,7 @@ class PlanTests(unittest.TestCase):
         before = (["base-0:1-1.fc45.x86_64"], [FP + " test public key"], [FP])
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "shared.lock")
-            def run_resolve(p, b, r):
+            def run_resolve(p, b, r, *, module_witness_build=False):
                 with open(path, "r+") as handle:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

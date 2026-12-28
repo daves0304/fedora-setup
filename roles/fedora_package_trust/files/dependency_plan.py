@@ -94,7 +94,53 @@ def action_count(items):
     return count if type(count) is int and count >= 0 else None
 
 
-def records(transaction, expected_action, no_problem, bindings, report=None):
+def reviewed_module_witness_build(packages, release, architecture):
+    """The same-Base witness is qualified only for the observed Fedora build.
+
+    Both library and binding identities must be present in the in-lock RPM
+    inventory. Adding a provider version to inventory alone cannot extend
+    this source-reviewed compatibility exception.
+    """
+    if release != "45" or architecture != "x86_64":
+        return False
+    for name in ("libdnf5", "python3-libdnf5"):
+        expected = f"{name}-0:5.4.10.0-1.fc45.x86_64"
+        installed = [p for p in packages if re.match(rf"^{name}-[0-9]+:", p)]
+        if installed != [expected]:
+            return False
+    return True
+
+
+def verify_module_witness(base, base_api, report):
+    """Use the native all-action predicate with no new jobs on the SAME Base.
+
+    libdnf5 5.4.10.0 Goal::resolve retains module DB original/changed state.
+    No-job resolution cannot discard enabling actions from the RPM-only goal;
+    it may add more actions, which also cause this conservative witness to fail.
+    Never load repositories again, add jobs, save module state or run a transaction.
+    """
+    witness_goal = base_api.Goal(base)
+    witness = witness_goal.resolve()
+    counts = {
+        "packages": witness.get_transaction_packages_count(),
+        "enumerated_packages": action_count(witness.get_transaction_packages()),
+        "groups": action_count(witness.get_transaction_groups()),
+        "environments": action_count(witness.get_transaction_environments()),
+    }
+    empty = witness.empty()
+    report["module_witness"] = {
+        "counts": counts,
+        "native_transaction_empty": empty if type(empty) is bool else None,
+        "no_solver_problems": witness.get_problems() == base_api.GoalProblem_NO_PROBLEM,
+    }
+    require(report["module_witness"]["no_solver_problems"] is True,
+            "Same-Base module witness reported solver problems")
+    require(all(type(count) is int and count == 0 for count in counts.values()),
+            "Same-Base module witness has unexpected or uninspectable actions")
+    require(empty is True, "Same-Base module witness not empty")
+
+
+def records(transaction, expected_action, no_problem, bindings, report=None, module_witness=None):
     require(transaction.get_problems() == no_problem, "Dependency resolution reported problems")
     counts = {}
     binding_types = {}
@@ -107,9 +153,15 @@ def records(transaction, expected_action, no_problem, bindings, report=None):
     if report is not None:
         report["non_rpm_action_counts"] = counts
         report["non_rpm_binding_types"] = binding_types
-    require(all(count is not None for count in counts.values()),
+    require(all(counts[name] is not None for name in ("groups", "environments")),
             "Non-RPM action container not inspectable")
-    require(all(count == 0 for count in counts.values()), "Non-RPM actions in plan")
+    require(all(counts[name] == 0 for name in ("groups", "environments")),
+            "Non-RPM actions in plan")
+    if counts["modules"] is None:
+        require(binding_types["modules"] == "SwigPyObject" and callable(module_witness),
+                "Non-RPM action container not inspectable on this provider build")
+    else:
+        require(counts["modules"] == 0, "Non-RPM actions in plan")
     result = []
     names = []
     seen = set()
@@ -142,6 +194,15 @@ def records(transaction, expected_action, no_problem, bindings, report=None):
     require(len(result) == transaction.get_transaction_packages_count() and
             0 < len(result) <= 100 and names.count(SPECIMEN) == 1,
             "Missing specimen or unexpected plan size")
+    if counts["modules"] is None:
+        # Keep the actual count unknown in the report. Do not infer zero from
+        # the Python proxy or serialization; record independent native evidence.
+        require(transaction.empty() is False, "Original native transaction unexpectedly empty")
+        module_witness()
+        if report is not None:
+            report["module_action_evidence"] = "same_base_native_empty"
+    elif report is not None:
+        report["module_action_evidence"] = "direct_module_count"
     return sorted(result, key=lambda x: x["nevra"])
 
 
@@ -186,7 +247,7 @@ def restrict_repos(base, repo_api, bindings):
     return callbacks
 
 
-def resolve(payload, bindings, result):
+def resolve(payload, bindings, result, *, module_witness_build=False):
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
     import libdnf5.transaction as transaction_api
@@ -229,8 +290,13 @@ def resolve(payload, bindings, result):
         goal.add_rpm_install(SPECIMEN)
         transaction = goal.resolve()
         result["stage"] = "validate package identities"
+        def witness():
+            result["stage"] = "same-Base native module witness"
+            verify_module_witness(base, base_api, result)
+
         plan = records(transaction, transaction_api.TransactionItemAction_INSTALL,
-                       base_api.GoalProblem_NO_PROBLEM, bindings, result)
+                       base_api.GoalProblem_NO_PROBLEM, bindings, result,
+                       module_witness=witness if module_witness_build else None)
         result["repositories"] = sorted(bindings)
         return plan
     finally:
@@ -264,7 +330,10 @@ def probe(payload):
                 "Installed RPM keys not approved")
         with tempfile.TemporaryDirectory(prefix="fedora-plan-") as directory:
             bindings = validated_snapshots(payload, directory)
-            plan = resolve(payload, bindings, result)
+            witness_build = reviewed_module_witness_build(before[0], payload["release"],
+                                                           payload["architecture"])
+            result["module_witness_build_reviewed"] = witness_build
+            plan = resolve(payload, bindings, result, module_witness_build=witness_build)
         result["plan"] = plan
         result["plan_sha256"] = hashlib.sha256(
             json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

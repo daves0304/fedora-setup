@@ -58,3 +58,5 @@ P1 is a static YAML-policy check; it does not prove arbitrary executable code is
 | test_module_witness_fixture / ModuleWitnessFixtureTests | Generated local metadata checksum/size and zero-RPM fixture, strict native bool and zero RPM/group/environment/problem checks | P2 module witness experiment; native behavior not covered by mocks |
 
 Explicit native experiment (not auto-run by unittest discovery): `/usr/bin/python3 -I -B tests/probe_module_witness.py` as a non-root user on Fedora. Synthetic local metadata only, no actual RPMs, host repos, transaction execution or authorization. Native result must be separately recorded in TESTING.md.
+
+P2 same-Base witness coverage (test_dependency_plan / PlanTests): reviewed exact installed provider build and rejection of drift/missing/other platform, strict native no-action predicate, unsupported opaque/nonempty cases, unknown count retained, same Base identity and lock ordering. Runtime module-witness experiment remains separate from mocked tests.
