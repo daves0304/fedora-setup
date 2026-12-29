@@ -41,3 +41,7 @@ fedora_workstation_desktop_packages:
 fedora_workstation_accessibility_packages:
   - orca
   - speech-dispatcher
+
+# Explicit experimental speech runtime, intentionally not included in normal site intent.
+fedora_workstation_piper_candidate_packages:
+  - python3-piper-tts

@@ -1,0 +1,8 @@
+---
+- name: Preview or explicitly apply experimental Fedora speech runtime
+  hosts: fedora_workstation
+  gather_facts: true
+  vars:
+    accessibility_speech_action: preview
+  roles:
+    - role: fedora_accessibility_speech

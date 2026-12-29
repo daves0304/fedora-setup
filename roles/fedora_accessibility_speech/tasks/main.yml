@@ -1,0 +1,52 @@
+---
+- name: Require explicit supported speech runtime action and candidate package list
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - accessibility_speech_action in ['preview', 'apply']
+      - fedora_workstation_piper_candidate_packages == ['python3-piper-tts']
+    fail_msg: "Only the reviewed experimental Piper runtime candidate is currently supported."
+
+- name: Compose experimental speech package intent without changing the default accessibility profile
+  ansible.builtin.set_fact:
+    fedora_piper_candidate_intent:
+      schema: 1
+      operation: ensure_present
+      packages: "{{ fedora_workstation_piper_candidate_packages }}"
+
+- name: Refuse generic request override of speech candidate
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_package_request is not defined or fedora_package_request == fedora_piper_candidate_intent
+
+- name: Preview experimental speech runtime through trusted package provider
+  ansible.builtin.include_role:
+    name: fedora_package_trust
+    tasks_from: request_preview_entry.yml
+  vars:
+    fedora_package_request: "{{ fedora_piper_candidate_intent }}"
+  when: accessibility_speech_action == 'preview'
+
+- name: Apply experimental speech runtime only through trusted package provider
+  ansible.builtin.include_role:
+    name: fedora_package_trust
+    tasks_from: request_apply_entry.yml
+  vars:
+    fedora_package_request: "{{ fedora_piper_candidate_intent }}"
+  when: accessibility_speech_action == 'apply'
+
+- name: Verify exact experimental runtime request evidence
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - speech_runtime_result.verified is sameas true
+      - speech_runtime_result.request == fedora_piper_candidate_intent
+      - speech_runtime_result.authorization == 'closed'
+  vars:
+    speech_runtime_result: "{{ fedora_request_preview if accessibility_speech_action == 'preview' else fedora_request_apply }}"
+  when: not ansible_check_mode
+
+- name: Report experimental speech boundary
+  ansible.builtin.debug:
+    msg: "Existing Orca and Speech Dispatcher settings unchanged by this role; no voice model acquisition, engine selection, service restart or speech performance qualification implemented."
