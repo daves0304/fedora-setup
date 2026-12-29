@@ -84,3 +84,5 @@ P12 `test_accessibility_speech_profile.py` asserts the experimental runtime rema
 P13 `test_piper_voice_candidate.py` tests the exact manifest shape, known blob digest calculation, size/hash mismatch and HTTPS URL validation offline. Staging on Fedora separately exercises public artifact downloads; no inference or live settings.
 
 P13 `test_piper_inference.py` verifies SHA256-protected private file copies, tamper/symlink denial, WAV format/non-silence and pinned qualification policy without invoking Piper. Live timing and auditory acceptance still require workstation testing.
+
+P15 `test_speech_dispatcher_qualification.py` checks bounded SSIP list parsing, exact dummy alias, refusal of extra/absent modules, malformed and unsuccessful responses. Native daemon startup and cleanup qualification remain separate on Fedora; no speech is requested.
