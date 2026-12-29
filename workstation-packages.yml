@@ -1,0 +1,23 @@
+---
+- name: Preview or explicitly apply inventory-owned workstation packages
+  hosts: fedora_workstation
+  gather_facts: true
+  vars:
+    workstation_package_action: preview
+  tasks:
+    - name: Require supported workstation package action
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - workstation_package_action in ['preview', 'apply']
+
+    - name: Preview workstation package intent
+      ansible.builtin.include_role:
+        name: base
+        tasks_from: preview.yml
+      when: workstation_package_action == 'preview'
+
+    - name: Apply workstation package intent with exact approval if required
+      ansible.builtin.include_role:
+        name: base
+      when: workstation_package_action == 'apply'

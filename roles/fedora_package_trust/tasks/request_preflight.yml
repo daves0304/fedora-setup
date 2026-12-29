@@ -1,0 +1,26 @@
+---
+# Shared setup; never grants package authorization.
+- name: Initialise closed package operation gate
+  ansible.builtin.import_tasks: initialise.yml
+
+- name: Require mandatory SELinux baseline
+  ansible.builtin.import_role:
+    name: linux_selinux
+
+- name: Validate request before publisher acquisition
+  ansible.builtin.import_tasks: request_validate.yml
+
+- name: Inspect candidate provider capabilities
+  ansible.builtin.import_tasks: provider_capabilities.yml
+  vars:
+    fedora_provider_capability_profile: runtime
+
+- name: Report check-mode boundary
+  ansible.builtin.debug:
+    msg: "CHECK: intent validated; publisher acquisition, dependency resolution, RPM acquisition and native test and apply skipped; gate closed."
+  when: ansible_check_mode
+
+- name: Verify publisher candidates
+  ansible.builtin.include_tasks: validate.yml
+  when: not ansible_check_mode
+

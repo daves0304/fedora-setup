@@ -29,3 +29,10 @@ fedora_provider_reviewed_versions:
     architectures: [x86_64]
     dnf: ["5.4.10.0"]
     rpm: ["6.1.0"]
+
+# Common Fedora package intent; minimal hosts will have their own qualified profile.
+fedora_base_packages:
+  - openssh-server
+  - firewalld
+  - git
+  - vim

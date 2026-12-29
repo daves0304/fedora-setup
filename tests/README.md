@@ -76,3 +76,5 @@ P8 extends test_dependency_plan / PlanTests with canonical approval binding to e
 P9 extends test_dependency_plan / PlanTests with root-private receipt traversal and file invariants, real temporary file publish/fsync and no-overwrite, linked start/finish verification, corrupt link and symlink/mode rejection, incomplete/failed evidence blocking changing request, no run on receipt-start failure and no-op state evidence. Physical receipt-bearing apply/SELinux/recovery remain separate. No adoption of old installed packages inferred from receipts.
 
 P10 receipt comparison tests in `test_dependency_plan.py` cover exact state matching, extra and missing identities, no receipts, disconnected history and recorded pre/post state digest extraction. Physical check/normal reconciliation is in TESTING.md.
+
+P11 tests in `test_workstation_package_profile.py` verify unchanged profile intent, shared explicit entrypoint routing, and site base ordering. Policy tests allow only exact reviewed DNF version-list data, while rejecting module invocations. The physical full suite and provider preview/apply are required separately.

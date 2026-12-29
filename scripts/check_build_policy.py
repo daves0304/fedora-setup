@@ -63,7 +63,7 @@ def inspect_yaml(path, source, policy):
                     record(node, "restricted command " + match.group())
                     break
 
-    def walk(node, active):
+    def walk(node, active, ancestry=()):
         if id(node) in active:
             raise ValueError("recursive YAML alias")
         active.add(id(node))
@@ -87,11 +87,27 @@ def inspect_yaml(path, source, policy):
                                             and isinstance(module, ScalarNode)):
                                         check_action(module.value, key, [*scalars(value), *extra])
                         else:
-                            check_action(name, key, [*scalars(value), *extra] if short_name(name) in COMMAND_MODULES else ())
-                    walk(value, active)
+                            # A narrow data-only exception: the reviewed DNF ABI version
+                            # list is not an Ansible action. Anything outside this exact
+                            # inventory location and shape remains subject to PKG-001.
+                            abi_version_data = (
+                                path == "inventory/group_vars/fedora.yml"
+                                and len(ancestry) == 2
+                                and ancestry[0] == "fedora_provider_reviewed_versions"
+                                and re.fullmatch(r"[0-9]+", ancestry[1])
+                                and name == "dnf"
+                                and isinstance(value, SequenceNode)
+                                and bool(value.value)
+                                and all(isinstance(item, ScalarNode)
+                                        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", item.value)
+                                        for item in value.value)
+                            )
+                            if not abi_version_data:
+                                check_action(name, key, [*scalars(value), *extra] if short_name(name) in COMMAND_MODULES else ())
+                    walk(value, active, ancestry + (key.value if isinstance(key, ScalarNode) else "",))
             elif isinstance(node, SequenceNode):
                 for child in node.value:
-                    walk(child, active)
+                    walk(child, active, ancestry + ("[]",))
         finally:
             active.remove(id(node))
 

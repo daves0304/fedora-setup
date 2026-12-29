@@ -1,6 +1,22 @@
 ---
-- name: Install workstation packages
-  become: true
-  ansible.builtin.dnf:
-    name: [openssh-server, firewalld, orca, speech-dispatcher, git, vim, ptyxis]
-    state: present
+- name: Compose workstation package intent
+  ansible.builtin.import_tasks: profile.yml
+
+- name: Ensure workstation packages through the trusted provider
+  ansible.builtin.include_role:
+    name: fedora_package_trust
+    tasks_from: request_apply_entry.yml
+    apply:
+      tags: [always]
+  vars:
+    fedora_package_request: "{{ fedora_workstation_package_intent }}"
+
+- name: Require verified profile apply before dependent configuration
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_apply is defined
+      - fedora_request_apply.verified is sameas true
+      - fedora_request_apply.request == fedora_workstation_package_intent
+      - fedora_request_apply.authorization == 'closed'
+  when: not ansible_check_mode

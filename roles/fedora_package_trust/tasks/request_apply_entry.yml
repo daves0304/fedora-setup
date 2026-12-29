@@ -1,0 +1,7 @@
+---
+- name: Prepare common package provider request
+  ansible.builtin.import_tasks: request_preflight.yml
+
+- name: Execute explicit apply path
+  ansible.builtin.include_tasks: request_apply.yml
+  when: not ansible_check_mode

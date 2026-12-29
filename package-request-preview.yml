@@ -2,41 +2,8 @@
 - name: Preview versioned Fedora package intent
   hosts: fedora
   gather_facts: true
-  vars:
-    fedora_provider_capability_profile: runtime
   tasks:
-    - name: Initialise closed package operation gate
+    - name: Invoke common trusted package request provider
       ansible.builtin.import_role:
         name: fedora_package_trust
-        tasks_from: initialise.yml
-
-    - name: Require mandatory SELinux baseline
-      ansible.builtin.import_role:
-        name: linux_selinux
-
-    - name: Validate request before publisher acquisition
-      ansible.builtin.import_role:
-        name: fedora_package_trust
-        tasks_from: request_validate.yml
-
-    - name: Inspect candidate provider capabilities
-      ansible.builtin.import_role:
-        name: fedora_package_trust
-        tasks_from: provider_capabilities.yml
-
-    - name: Report check-mode boundary
-      ansible.builtin.debug:
-        msg: "CHECK: intent validated; publisher acquisition, dependency resolution, RPM acquisition and native test skipped; gate closed."
-      when: ansible_check_mode
-
-    - name: Verify publisher candidates
-      ansible.builtin.include_role:
-        name: fedora_package_trust
-        tasks_from: validate.yml
-      when: not ansible_check_mode
-
-    - name: Qualify shared package request preview without installation
-      ansible.builtin.include_role:
-        name: fedora_package_trust
-        tasks_from: request_preview.yml
-      when: not ansible_check_mode
+        tasks_from: request_preview_entry.yml

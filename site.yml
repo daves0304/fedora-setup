@@ -9,7 +9,7 @@
       tags: [always]
   roles:
     - role: base
-      tags: [base]
+      tags: [always, base]
     - role: security
       tags: [security]
     - role: desktop

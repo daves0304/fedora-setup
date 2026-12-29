@@ -1,0 +1,20 @@
+---
+- name: Compose workstation package intent
+  ansible.builtin.import_tasks: profile.yml
+
+- name: Preview workstation packages through the trusted provider
+  ansible.builtin.include_role:
+    name: fedora_package_trust
+    tasks_from: request_preview_entry.yml
+  vars:
+    fedora_package_request: "{{ fedora_workstation_package_intent }}"
+
+- name: Require verified profile preview without apply
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_preview is defined
+      - fedora_request_preview.verified is sameas true
+      - fedora_request_preview.request == fedora_workstation_package_intent
+      - fedora_request_preview.native_apply_called is sameas false
+  when: not ansible_check_mode

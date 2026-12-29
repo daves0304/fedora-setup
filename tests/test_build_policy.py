@@ -59,6 +59,15 @@ class PackagePolicyTests(unittest.TestCase):
         source = "- ansible.builtin.package_facts: {}\n- command: journalctl -u dnf5-offline-transaction.service\n- debug: {msg: 'dnf install hello'}\n"
         self.assertFalse(self.check(source))
 
+    def test_exact_provider_abi_version_data_exception(self):
+        valid = 'fedora_provider_reviewed_versions: {"45": {dnf: ["5.4.10.0"]}}'
+        path = "inventory/group_vars/fedora.yml"
+        self.assertFalse(self.check(valid, path))
+        self.assertTrue(self.check(valid, "roles/example/tasks/main.yml"))
+        self.assertTrue(self.check('fedora_provider_reviewed_versions: {"45": {dnf: {name: hello}}}', path))
+        self.assertTrue(self.check('fedora_provider_reviewed_versions: {"45": {dnf: ["install hello"]}}', path))
+        self.assertTrue(self.check('elsewhere: {dnf: ["5.4.10.0"]}', path))
+
     def test_invalid_yaml_is_not_a_pass(self):
         with self.assertRaises(yaml.YAMLError):
             self.check("- dnf: [")

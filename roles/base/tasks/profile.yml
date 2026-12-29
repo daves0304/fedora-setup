@@ -1,0 +1,22 @@
+---
+- name: Require separate workstation package intent lists
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_base_packages is sequence and fedora_base_packages is not string and fedora_base_packages is not mapping
+      - fedora_workstation_desktop_packages is sequence and fedora_workstation_desktop_packages is not string and fedora_workstation_desktop_packages is not mapping
+      - fedora_workstation_accessibility_packages is sequence and fedora_workstation_accessibility_packages is not string and fedora_workstation_accessibility_packages is not mapping
+
+- name: Compose the workstation package request from inventory
+  ansible.builtin.set_fact:
+    fedora_workstation_package_intent:
+      schema: 1
+      operation: ensure_present
+      packages: "{{ (fedora_base_packages + fedora_workstation_desktop_packages + fedora_workstation_accessibility_packages) | sort }}"
+
+- name: Require no generic intent override of workstation profile
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_package_request is not defined or fedora_package_request == fedora_workstation_package_intent
+    fail_msg: Workstation package intent comes from inventory; use the generic package request playbook for other requests.
