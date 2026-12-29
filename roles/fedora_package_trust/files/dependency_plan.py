@@ -806,7 +806,7 @@ def validate_receipt_document(document):
             "Receipt exact transaction evidence differs")
 
 
-def receipt_inventory(fd):
+def receipt_inventory(fd, *, include_state_digests=False):
     """Structural local evidence audit, not tamper-proof logging or package adoption."""
     answer = {"storage_present": fd is not None, "completed": [], "unfinished": [],
               "failed": [], "invalid_count": 0}
@@ -856,6 +856,10 @@ def receipt_inventory(fd):
                     "Receipt completion evidence differs")
             answer["completed"].append({"id": ident, "approval_sha256": start["approval_sha256"],
                                         "installed_nevras": sorted(r["nevra"] for r in document["plan"])})
+            if include_state_digests:
+                answer["completed"][-1].update(
+                    pre_state_sha256=document["installed_state_sha256"],
+                    post_state_sha256=finish["actual_state_sha256"])
         except (KeyError, TypeError, ValueError, PlanError):
             answer["invalid_count"] += 1
     return answer
@@ -903,7 +907,34 @@ def finish_request_receipt(fd, receipt, outcome, actual, result):
     result["receipt_completed"] = True
 
 
-def audit_receipts():
+def reconcile_receipt_snapshot(completed, current):
+    """Compare exact installed identities and recorded whole-state digests, not file integrity."""
+    installed = set(current[0])
+    recorded = {nevra for receipt in completed for nevra in receipt["installed_nevras"]}
+    present = sorted(installed & recorded)
+    absent = sorted(recorded - installed)
+    digest = plan_digest(current)
+    matching = sorted(r["id"] for r in completed if r["post_state_sha256"] == digest)
+    post_digests = {r["post_state_sha256"] for r in completed}
+    roots = sorted(r["id"] for r in completed if r["pre_state_sha256"] not in post_digests)
+    warnings = []
+    if not completed:
+        warnings.append("No completed receipts; installed package provenance is unassessed.")
+    elif not matching:
+        warnings.append("Current package/key inventory differs from every completed receipt post-state; investigate out-of-band changes.")
+    if absent:
+        warnings.append("Previously recorded exact RPM identities are absent; removal or version change possible.")
+    if len(roots) > 1:
+        warnings.append("Receipt history has multiple unlinked starting states; investigate historical inventory changes.")
+    return {"installed_identity_count": len(installed), "recorded_present": present,
+            "recorded_absent": absent, "unattributed_identity_count": len(installed - recorded),
+            "current_state_sha256": digest, "matching_receipt_ids": matching,
+            "receipt_history_root_ids": roots, "warnings": warnings,
+            "baseline_adopted": False, "installed_file_integrity_verified": False,
+            "manual_installation_attributed": False}
+
+
+def audit_receipts(*, reconcile=False):
     report = {"verified": False, "authorization": "closed", "stage": "receipt inventory"}
     lock = directory = None
     try:
@@ -916,8 +947,15 @@ def audit_receipts():
                 not info.st_mode & 0o022, "Unsafe maintenance lock")
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         directory = open_receipt_directory()
-        report.update(receipt_inventory(directory))
-        report["verified"] = not (report["invalid_count"] or report["unfinished"] or report["failed"])
+        report.update(receipt_inventory(directory, include_state_digests=reconcile))
+        structurally_valid = not (report["invalid_count"] or report["unfinished"] or report["failed"])
+        if reconcile and structurally_valid:
+            report["stage"] = "reconcile installed inventory"
+            before = snapshot(lock)
+            comparison = reconcile_receipt_snapshot(report["completed"], before)
+            require(snapshot(lock) == before, "Installed state changed during reconciliation; retry inspection")
+            report["reconciliation"] = comparison
+        report["verified"] = structurally_valid
         report["stage"] = "complete"
     except (OSError, PlanError, ValueError) as exc:
         report["error"] = str(exc) if isinstance(exc, PlanError) else type(exc).__name__
@@ -1388,6 +1426,8 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args == ["--audit-receipts"]:
         print(json.dumps(audit_receipts()))
+    elif args == ["--reconcile-receipts"]:
+        print(json.dumps(audit_receipts(reconcile=True)))
     elif args == ["--validate-request"]:
         try:
             print(json.dumps({"valid": True, "packages": validate_request(json.load(sys.stdin))}))

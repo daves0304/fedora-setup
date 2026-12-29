@@ -1,0 +1,18 @@
+---
+- name: Reconcile installed RPM inventory against protected receipt evidence
+  hosts: fedora
+  gather_facts: true
+  tasks:
+    - name: Initialise closed package operation gate
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: initialise.yml
+
+    - name: Require mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+
+    - name: Reconcile installed package identities without adoption
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: receipt_reconcile.yml

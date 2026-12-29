@@ -230,6 +230,39 @@ class PlanTests(unittest.TestCase):
                         self.assertEqual(finished.call_args.args[2], "verified" if case == "valid" else "not_verified")
                     self.assertEqual(conf.tsflags, ["test"])
 
+    def test_reconciliation_exact_state_and_unattributed_packages(self):
+        current = (["base-0:1-1.noarch", "tree-0:1-1.x86_64"], ["key"], [FP])
+        receipt = {"id": "a", "installed_nevras": [current[0][1]],
+                   "pre_state_sha256": "0" * 64, "post_state_sha256": PLAN.plan_digest(current)}
+        clean = PLAN.reconcile_receipt_snapshot([receipt], current)
+        self.assertEqual(clean["matching_receipt_ids"], ["a"])
+        self.assertEqual(clean["recorded_present"], [current[0][1]])
+        self.assertEqual(clean["unattributed_identity_count"], 1)
+        self.assertEqual(clean["warnings"], [])
+        self.assertFalse(clean["baseline_adopted"])
+        self.assertFalse(clean["manual_installation_attributed"])
+        changed = PLAN.reconcile_receipt_snapshot([receipt], (current[0] + ["new"], current[1], current[2]))
+        self.assertEqual(changed["matching_receipt_ids"], [])
+        self.assertEqual(changed["unattributed_identity_count"], 2)
+        self.assertEqual(len(changed["warnings"]), 1)
+        removed = PLAN.reconcile_receipt_snapshot([receipt], (current[0][:1], current[1], current[2]))
+        self.assertEqual(removed["recorded_absent"], [current[0][1]])
+        self.assertEqual(len(removed["warnings"]), 2)
+        self.assertTrue(PLAN.reconcile_receipt_snapshot([], current)["warnings"])
+
+    def test_reconciliation_detects_disconnected_receipt_history(self):
+        current = (["base", "tree", "hello"], ["key"], [FP])
+        first = {"id": "a", "installed_nevras": ["tree"], "pre_state_sha256": "0" * 64,
+                 "post_state_sha256": "1" * 64}
+        second = {"id": "b", "installed_nevras": ["hello"], "pre_state_sha256": "2" * 64,
+                  "post_state_sha256": PLAN.plan_digest(current)}
+        result = PLAN.reconcile_receipt_snapshot([first, second], current)
+        self.assertEqual(result["receipt_history_root_ids"], ["a", "b"])
+        self.assertEqual(result["matching_receipt_ids"], ["b"])
+        self.assertEqual(len(result["warnings"]), 1)
+        second["pre_state_sha256"] = first["post_state_sha256"]
+        self.assertEqual(PLAN.reconcile_receipt_snapshot([first, second], current)["warnings"], [])
+
     def test_receipt_storage_safe_durable_pair_and_no_overwrite(self):
         before = ([], ["key"], [FP])
         request = {"schema": 1, "operation": "ensure_present", "packages": ["tree"]}
@@ -269,6 +302,9 @@ class PlanTests(unittest.TestCase):
                     report = PLAN.receipt_inventory(fd)
                     self.assertEqual(report["invalid_count"], 0)
                     self.assertEqual(report["completed"][0]["installed_nevras"], [records[0]["nevra"]])
+                    detailed = PLAN.receipt_inventory(fd, include_state_digests=True)
+                    self.assertEqual(detailed["completed"][0]["post_state_sha256"], PLAN.plan_digest(expected))
+                    self.assertEqual(detailed["completed"][0]["pre_state_sha256"], PLAN.plan_digest(before))
                     self.assertEqual(report["unfinished"], [])
                     with self.assertRaises(FileExistsError):
                         PLAN.finish_request_receipt(fd, receipt, "not_verified", before, result)
