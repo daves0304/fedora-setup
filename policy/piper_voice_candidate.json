@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "voice": "en_GB-cori-medium",
+  "repository": "rhasspy/piper-voices",
+  "revision": "217ddc79818708b078d0d14a8fae9608b9d77141",
+  "directory": "en/en_GB/cori/medium",
+  "status": "candidate_not_approved_for_loading",
+  "artifacts": [
+    {"name": "MODEL_CARD", "bytes": 474, "git_blob_sha1": "e8db5ebbd9884c65262694f9a3c475617eb4c122"},
+    {"name": "en_GB-cori-medium.onnx.json", "bytes": 4966, "git_blob_sha1": "dba82adcb901f9cb8084dedd976a51ea5524f89a"},
+    {"name": "en_GB-cori-medium.onnx", "bytes": 63531379, "sha256": "1899f98e5fb8310154f3c2973f4b8a929ba7245e722b3d3a85680b833d95f10d"}
+  ]
+}

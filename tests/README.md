@@ -80,3 +80,5 @@ P10 receipt comparison tests in `test_dependency_plan.py` cover exact state matc
 P11 tests in `test_workstation_package_profile.py` verify unchanged profile intent, shared explicit entrypoint routing, and site base ordering. Policy tests allow only exact reviewed DNF version-list data, while rejecting module invocations. The physical full suite and provider preview/apply are required separately.
 
 P12 `test_accessibility_speech_profile.py` asserts the experimental runtime remains outside normal site and package lists and that preview/apply route through the explicit trusted provider entrypoints. Physical runtime and model tests remain separate.
+
+P13 `test_piper_voice_candidate.py` tests the exact manifest shape, known blob digest calculation, size/hash mismatch and HTTPS URL validation offline. Staging on Fedora separately exercises public artifact downloads; no inference or live settings.
