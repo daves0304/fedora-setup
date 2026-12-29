@@ -5,6 +5,8 @@
     that:
       - (fedora_package_trust_artifact_qualification | default(false)) is boolean
       - (fedora_package_trust_install_test_qualification | default(false)) is boolean
+      - (fedora_package_trust_negative_test_qualification | default(false)) is boolean
+      - not (fedora_package_trust_negative_test_qualification | default(false)) or (fedora_package_trust_install_test_qualification | default(false))
       - not (fedora_package_trust_install_test_qualification | default(false)) or (fedora_package_trust_artifact_qualification | default(false))
 
 - name: Resolve restricted cached package plan without installation
@@ -13,14 +15,14 @@
     argv:
       - /usr/bin/timeout
       - --kill-after=10s
-      - "{{ '480s' if fedora_package_trust_install_test_qualification | default(false) else ('360s' if fedora_package_trust_artifact_qualification | default(false) else '180s') }}"
+      - "{{ '900s' if fedora_package_trust_negative_test_qualification | default(false) else ('480s' if fedora_package_trust_install_test_qualification | default(false) else ('360s' if fedora_package_trust_artifact_qualification | default(false) else '180s')) }}"
       - /usr/bin/python3
       - -I
       - -B
       - -c
       - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
-      - "{{ '--qualify-install-test' if fedora_package_trust_install_test_qualification | default(false) else ('--qualify-artifacts' if fedora_package_trust_artifact_qualification | default(false) else '--plan-only') }}"
-    stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture']} | to_json }}"
+      - "{{ '--qualify-negative-test' if fedora_package_trust_negative_test_qualification | default(false) else ('--qualify-install-test' if fedora_package_trust_install_test_qualification | default(false) else ('--qualify-artifacts' if fedora_package_trust_artifact_qualification | default(false) else '--plan-only')) }}"
+    stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture']} | combine({'negative_fixtures': (positive_specimen.stdout | from_json).transaction_fixtures, 'unapproved_fingerprint': (positive_specimen.stdout | from_json).unapproved_fingerprint} if fedora_package_trust_negative_test_qualification | default(false) else {}) | to_json }}"
   environment:
     LC_ALL: C
   register: fedora_dependency_plan_result
@@ -73,3 +75,15 @@
       - ((fedora_dependency_plan_result.stdout | from_json).local_test_plan | length) == ((fedora_dependency_plan_result.stdout | from_json).plan | length)
     fail_msg: "BLOCKED: exact local transaction test incomplete; gate remains closed."
   when: fedora_package_trust_install_test_qualification | default(false)
+
+
+- name: Require all three exact native negative controls without authorization
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_dependency_plan_result.stdout | from_json).negative_controls_verified is sameas true
+      - ((fedora_dependency_plan_result.stdout | from_json).negative_results.keys() | list | sort) == ['tampered', 'unapproved', 'unsigned']
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+    fail_msg: "BLOCKED: negative native transaction qualification incomplete; gate remains closed."
+  when: fedora_package_trust_negative_test_qualification | default(false)

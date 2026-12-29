@@ -557,8 +557,13 @@ class PlanTests(unittest.TestCase):
             artifact = root / "artifact-0" / "hello.rpm"
             artifact.parent.mkdir()
             staged = [(record, artifact, 7)]
-            for outcome in (0, 4):
-                with self.subTest(outcome=outcome):
+            for outcome, negative, problems, accepted in (
+                    (0, None, [], True), (4, None, [], False),
+                    (6, "unsigned", ["exact"], True), (0, "unsigned", [], False),
+                    (4, "unsigned", ["exact"], False),
+                    (6, "unsigned", ["unrelated"], False),
+                    (6, "unsigned", [], False)):
+                with self.subTest(outcome=outcome, negative=negative, problems=problems):
                     conf = SimpleNamespace(installroot="/", pkg_gpgcheck=True, localpkg_gpgcheck=True,
                                            tsflags=[], skip_system_repo_lock=False)
                     base = Mock()
@@ -571,7 +576,9 @@ class PlanTests(unittest.TestCase):
                     goal.get_allow_erasing.return_value = False
                     local = goal.resolve.return_value
                     local.get_transaction_problems.return_value = []
-                    local.get_gpg_signature_problems.return_value = []
+                    local.get_gpg_signature_problems.return_value = [
+                        "OpenPGP check for package hello (" + str(artifact) + ")" if v == "exact"
+                        else v for v in problems]
                     def native_test():
                         base.lock_system_repo.assert_called_once_with(1, 2)
                         base.unlock_system_repo.assert_not_called()
@@ -581,27 +588,33 @@ class PlanTests(unittest.TestCase):
 
                     local.test.side_effect = native_test
                     base_api = SimpleNamespace(Base=lambda: base, Goal=lambda _: goal,
-                                               Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0))
+                                               Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0,
+                                                                           TransactionRunResult_ERROR_GPG_CHECK=6))
                     repo_api = SimpleNamespace(Repo=SimpleNamespace(Type_SYSTEM=5))
                     txn_api = SimpleNamespace()
                     utils_api = SimpleNamespace(LockAccess_WRITE=1, LockBlocking_NON_BLOCKING=2)
                     package = SimpleNamespace(base=base_api, repo=repo_api, transaction=txn_api, utils=utils_api)
                     modules = {"libdnf5": package, "libdnf5.base": base_api, "libdnf5.repo": repo_api,
                                "libdnf5.transaction": txn_api, "libdnf5.utils": utils_api}
-                    result = {"module_witness_build_reviewed": True, "artifacts_verified": True}
+                    result = {"module_witness_build_reviewed": True,
+                              "artifacts_verified": negative is None,
+                              "original_artifacts_verified": negative is not None}
                     with patch.dict(sys.modules, modules), \
                          patch.object(PLAN, "snapshot", return_value=before), \
                          patch.object(PLAN, "artifact_digests", return_value=DIGEST), \
                          patch.object(PLAN, "current_available", return_value=[]), \
                          patch.object(PLAN, "require_live_artifacts"), \
                          patch.object(PLAN, "validate_local_test_plan"):
-                        if outcome == 0:
-                            PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result)
-                            self.assertTrue(result["local_test_verified"])
+                        verified = "negative_test_verified" if negative else "local_test_verified"
+                        if accepted:
+                            PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result,
+                                                           negative_case=negative)
+                            self.assertTrue(result[verified])
                         else:
                             with self.assertRaises(PLAN.PlanError):
-                                PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result)
-                            self.assertNotIn("local_test_verified", result)
+                                PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result,
+                                                               negative_case=negative)
+                            self.assertNotIn(verified, result)
                     sack.create_repos_from_system_configuration.assert_not_called()
                     sack.load_repos.assert_called_once_with(5)
                     sack.add_cmdline_packages.assert_called_once_with([str(artifact)], True)
@@ -610,6 +623,65 @@ class PlanTests(unittest.TestCase):
                     local.run.assert_not_called()
                     local.download.assert_not_called()
                     base.unlock_system_repo.assert_called_once_with()
+
+    def test_negative_bundle_requires_exact_original_and_unapproved_signer(self):
+        import base64
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "artifact-0" / "hello.rpm"
+            path.parent.mkdir()
+            path.write_bytes(b"original")
+            def entry(value):
+                return {"name": path.name, "sha256": hashlib.sha256(value).hexdigest(),
+                        "data": base64.b64encode(value).decode()}
+            bundle = {"positive": entry(b"original"), "unsigned": entry(b"unsigned"),
+                      "unapproved": entry(b"unapproved"), "tampered": entry(b"origina" + bytes([ord("l") ^ 1]))}
+            data = dict(payload(), negative_fixtures=bundle, unapproved_fingerprint="c" * 40)
+            record = PLAN.records(transaction([item()]), 1, 0, binding())[0]
+            staged = [(record, path, 7)]
+            before = ([], [], [FP])
+            result = {"artifacts_verified": True, "module_witness_build_reviewed": True}
+            def qualify(p, r, files, b, fd, evidence, *, negative_case):
+                self.assertEqual(files[0][1].read_bytes(), base64.b64decode(bundle[negative_case]["data"]))
+                self.assertNotIn("artifacts_verified", evidence)
+                evidence.update(negative_test_verified=True, native_signature_rejection_verified=True,
+                                native_transaction_test_called=True, native_transaction_test_success=False,
+                                native_transaction_test_result=6, native_signature_problem_count=1,
+                                native_transaction_problem_count=0, native_test_write_lock_acquired=True,
+                                local_test_available_repositories=[], local_test_flags=["test"])
+            with patch.object(PLAN, "qualify_local_transaction", side_effect=qualify) as native, \
+                 patch.object(PLAN, "require_live_artifacts"):
+                PLAN.qualify_negative_transactions(data, root, staged, before, 3, result)
+                self.assertTrue(result["negative_controls_verified"])
+                self.assertEqual(native.call_count, 3)
+                self.assertEqual(path.read_bytes(), b"original")
+            for bad in (dict(data, unapproved_fingerprint=FP),
+                        dict(data, negative_fixtures=dict(bundle, positive=entry(b"different"))),
+                        dict(data, negative_fixtures=dict(bundle, tampered=entry(b"different"))),
+                        dict(data, negative_fixtures=dict(bundle, unsigned=bundle["positive"]))):
+                with patch.object(PLAN, "qualify_local_transaction") as native:
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.qualify_negative_transactions(bad, root, staged, before, 3, {})
+                    native.assert_not_called()
+
+    def test_live_negative_requires_expected_signature_class(self):
+        record = PLAN.records(transaction([item()]), 1, 0, binding())[0]
+        path = Path("/private/hello.rpm")
+        policy = SimpleNamespace(returncode=0, stdout="all\n0x20100\n0xf0000\n")
+        neg = SimpleNamespace(returncode=1, stdout=str(path) + ": digests SIGNATURES NOT OK\n")
+        for case, detail, accepted in (("unsigned", "RSA signature: NOTFOUND", True),
+                                       ("unsigned", "signature: NOKEY", False),
+                                       ("unapproved", "signature: NOKEY", True),
+                                       ("unapproved", "network error", False)):
+            verbose = SimpleNamespace(returncode=1, stdout=detail, stderr="")
+            with patch.object(PLAN, "artifact_digests"), \
+                 patch.object(PLAN, "inspect_native", side_effect=[policy, neg, verbose]):
+                if accepted:
+                    PLAN.require_live_artifacts([(record, path, 7)], 3, case)
+                else:
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.require_live_artifacts([(record, path, 7)], 3, case)
 
     def test_root_refusal_before_lock(self):
         with patch.object(PLAN.os, "geteuid", return_value=1000), patch.object(PLAN.os, "open") as op:

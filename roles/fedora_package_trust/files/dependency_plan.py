@@ -13,6 +13,7 @@ import tempfile
 
 LOCK = "/run/lock/fedora-setup-maintenance.lock"
 SPECIMEN = "hello"
+NEGATIVE_CASES = ("unsigned", "unapproved", "tampered")
 REPOSITORIES = {"fedora", "updates"}
 FINGERPRINT = re.compile(r"[0-9a-f]{40}")
 CHECKSUM_LENGTHS = {"sha256": 64, "sha384": 96, "sha512": 128}
@@ -574,7 +575,7 @@ def validate_local_test_plan(transaction, base, base_api, repo_api, transaction_
     result["local_test_plan"] = sorted(entries, key=lambda x: x["nevra"])
 
 
-def require_live_artifacts(staged, fd):
+def require_live_artifacts(staged, fd, negative_case=None):
     native = inspect_native(["/usr/bin/rpm", "--eval",
                              "%{_pkgverify_level}\n%{_pkgverify_flags}\n%{_vsflags_install}"], fd)
     require(native.returncode == 0 and native.stdout.splitlines() ==
@@ -583,20 +584,42 @@ def require_live_artifacts(staged, fd):
         artifact_digests(path, record)
         checked = inspect_native(["/usr/bin/rpmkeys", "--define", "_pkgverify_level all",
                                   "--define", "_pkgverify_flags 0x0", "--checksig", str(path)], fd)
-        require(checked.returncode == 0 and checked.stdout.splitlines() ==
-                [str(path) + ": digests signatures OK"],
-                "Exact local RPM not verified by existing live keyring")
+        if negative_case is not None and record["name"] == SPECIMEN:
+            verdicts = ["digests SIGNATURES NOT OK"]
+            if negative_case == "tampered":
+                verdicts += ["DIGESTS signatures NOT OK", "DIGESTS SIGNATURES NOT OK",
+                             "DIGESTS NOT OK"]
+            require(negative_case in NEGATIVE_CASES and checked.returncode == 1 and
+                    checked.stdout.splitlines() in [[str(path) + ": " + v] for v in verdicts],
+                    "Expected negative fixture not rejected by live RPM keyring")
+            if negative_case != "tampered":
+                verbose = inspect_native(["/usr/bin/rpmkeys", "--define", "_pkgverify_level all",
+                                          "--define", "_pkgverify_flags 0x0", "--verbose",
+                                          "--checksig", str(path)], fd)
+                detail = verbose.stdout + "\n" + verbose.stderr
+                missing = bool(re.search(r": NOKEY\s*$", detail, re.MULTILINE))
+                unsigned = bool(re.search(r"signature:\s*NOTFOUND\s*$", detail,
+                                          re.MULTILINE | re.IGNORECASE))
+                require(verbose.returncode == 1 and
+                        (missing if negative_case == "unapproved" else unsigned and not missing),
+                        "Negative fixture signer classification differs")
+        else:
+            require(checked.returncode == 0 and checked.stdout.splitlines() ==
+                    [str(path) + ": digests signatures OK"],
+                    "Exact local RPM not verified by existing live keyring")
 
 
-def qualify_local_transaction(payload, root, staged, before, fd, result):
+def qualify_local_transaction(payload, root, staged, before, fd, result, *, negative_case=None):
     """A fresh local-only Base and write lock, using only Transaction.test()."""
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
     import libdnf5.transaction as transaction_api
     import libdnf5.utils as utils_api
 
+    require(negative_case is None or negative_case in NEGATIVE_CASES, "Unknown negative case")
     require(result.get("module_witness_build_reviewed") is True and
-            result.get("artifacts_verified") is True and staged,
+            (result.get("artifacts_verified") is True if negative_case is None else
+             result.get("original_artifacts_verified") is True) and staged,
             "Local transaction test requires reviewed build and verified staged artifacts")
     result["stage"] = "compare live state before native local test"
     require(snapshot(fd) == before, "Installed state changed between plan and local test")
@@ -637,7 +660,7 @@ def qualify_local_transaction(payload, root, staged, before, fd, result):
     try:
         result["native_test_write_lock_acquired"] = True
         require(snapshot(fd) == before, "Installed state changed before locked local test")
-        require_live_artifacts(staged, fd)
+        require_live_artifacts(staged, fd, negative_case)
         result["stage"] = "load installed state and exact local RPMs"
         sack.load_repos(repo_api.Repo.Type_SYSTEM)
         # Paths are absolute private files, never URLs. Ignore the binding's
@@ -661,7 +684,7 @@ def qualify_local_transaction(payload, root, staged, before, fd, result):
         result["local_test_available_repositories"] = []
         result["local_test_flags"] = list(conf.tsflags)
         require(snapshot(fd) == before, "Installed state changed before transaction test")
-        require_live_artifacts(staged, fd)
+        require_live_artifacts(staged, fd, negative_case)
         result["stage"] = "execute native RPM transaction TEST ONLY"
         result["native_transaction_test_called"] = True
         outcome = local.test()
@@ -669,17 +692,88 @@ def qualify_local_transaction(payload, root, staged, before, fd, result):
             outcome == base_api.Transaction.TransactionRunResult_SUCCESS)
         result["native_transaction_test_result"] = outcome if type(outcome) is int else None
         result["native_transaction_problem_count"] = action_count(local.get_transaction_problems())
-        result["native_signature_problem_count"] = action_count(local.get_gpg_signature_problems())
-        require(result["native_transaction_test_success"] is True and
-                result["native_transaction_problem_count"] == 0 and
-                result["native_signature_problem_count"] == 0,
-                "Native transaction test did not establish success without signature problems")
+        signature_problems = local.get_gpg_signature_problems()
+        result["native_signature_problem_count"] = action_count(signature_problems)
+        if negative_case is None:
+            require(result["native_transaction_test_success"] is True and
+                    result["native_transaction_problem_count"] == 0 and
+                    result["native_signature_problem_count"] == 0,
+                    "Native transaction test did not establish success without signature problems")
+        else:
+            rejected_paths = [str(path) for record, path, _ in staged if record["name"] == SPECIMEN]
+            require(len(rejected_paths) == 1 and
+                    outcome == base_api.Transaction.TransactionRunResult_ERROR_GPG_CHECK and
+                    result["native_transaction_test_success"] is False and
+                    result["native_transaction_problem_count"] == 0 and
+                    result["native_signature_problem_count"] == 1 and
+                    all("OpenPGP check for package " in problem and
+                        ("(" + rejected_paths[0] + ")") in problem for problem in signature_problems),
+                    "Native test did not establish exact negative signature rejection")
+            result["native_signature_rejection_verified"] = True
         result["stage"] = "verify unchanged live state after transaction test"
         require(snapshot(fd) == before, "Installed package or key identity changed in local test")
-        require_live_artifacts(staged, fd)
-        result["local_test_verified"] = True
+        require_live_artifacts(staged, fd, negative_case)
+        result["local_test_verified" if negative_case is None else "negative_test_verified"] = True
     finally:
         base.unlock_system_repo()
+
+
+def qualify_negative_transactions(payload, root, staged, before, fd, result):
+    """Test deliberate invalid copies only; never mark them trusted artifacts."""
+    result["stage"] = "bind negative fixtures to original verified specimen"
+    bundle = payload["negative_fixtures"]
+    require(set(bundle) == {"positive", *NEGATIVE_CASES}, "Incomplete negative specimen bundle")
+    signer = payload["unapproved_fingerprint"]
+    require(isinstance(signer, str) and FINGERPRINT.fullmatch(signer) and
+            signer not in before[2] and signer not in payload["allowed_fingerprints"],
+            "Negative control signer not demonstrably unapproved")
+    specimens = [(record, path, reason) for record, path, reason in staged
+                 if record["name"] == SPECIMEN]
+    require(len(specimens) == 1, "Expected exactly one original specimen")
+    record, path, reason = specimens[0]
+    data = {}
+    for case, entry in bundle.items():
+        require(entry["name"] == path.name, "Negative bundle filename differs")
+        value = base64.b64decode(entry["data"], validate=True)
+        require(0 < len(value) <= 32 * 1024 * 1024 and
+                hashlib.sha256(value).hexdigest() == entry["sha256"],
+                "Negative specimen digest or size differs")
+        data[case] = value
+    require(data["positive"] == path.read_bytes() and
+            len({entry["sha256"] for entry in bundle.values()}) == 4,
+            "Negative controls do not match exact original or are not distinct")
+    require(data["tampered"] == data["positive"][:-1] +
+            bytes([data["positive"][-1] ^ 1]), "Tampered control not exact payload change")
+    result["negative_results"] = {}
+    for case in NEGATIVE_CASES:
+        result["stage"] = "native negative test: " + case
+        directory = root / ("negative-" + case)
+        directory.mkdir(mode=0o700)
+        candidate = directory / path.name
+        candidate.write_bytes(data[case])
+        candidate.chmod(0o600)
+        modified = dict(record, metadata_checksum_algorithm="sha256",
+                        metadata_checksum=bundle[case]["sha256"], download_size=len(data[case]))
+        # This checksum describes intentionally invalid bytes, NOT repository trust.
+        case_staged = [(modified, candidate, reason) if r["name"] == SPECIMEN
+                       else (r, p, why) for r, p, why in staged]
+        evidence = {"original_artifacts_verified": result["artifacts_verified"],
+                    "module_witness_build_reviewed": result["module_witness_build_reviewed"]}
+        result["negative_results"][case] = evidence
+        qualify_local_transaction(payload, root, case_staged, before, fd, evidence, negative_case=case)
+        require(evidence.get("negative_test_verified") is True and
+                evidence.get("native_signature_rejection_verified") is True,
+                "Negative native test incomplete")
+        # Compact successful case reports. Keep detailed safe evidence on failure.
+        result["negative_results"][case] = {
+            key: evidence[key] for key in ("negative_test_verified",
+                "native_signature_rejection_verified", "native_transaction_test_called",
+                "native_transaction_test_success", "native_transaction_test_result",
+                "native_signature_problem_count", "native_transaction_problem_count",
+                "native_test_write_lock_acquired", "local_test_available_repositories", "local_test_flags")
+        }
+    require_live_artifacts(staged, fd)
+    result["negative_controls_verified"] = True
 
 
 def resolve(payload, bindings, result, *, module_witness_build=False, artifact_context=None):
@@ -747,13 +841,14 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
         base.unlock_system_repo()
 
 
-def probe(payload, *, acquire=False, test=False):
+def probe(payload, *, acquire=False, test=False, negative=False):
     result = {"verified": False, "authorization": "closed", "stage": "initialisation",
               "specimen": SPECIMEN, "metadata_only": not acquire, "lock_acquired": False,
               "native_lock_acquired": False, "installed_state_unchanged": False}
     fd = None
     before = None
     try:
+        require(not negative or (test and acquire), "Negative qualification requires positive test")
         require(not test or acquire, "Local transaction test requires artifact qualification")
         require(os.geteuid() == 0, "Root required for protected plan")
         result["stage"] = "shared maintenance lock"
@@ -788,6 +883,8 @@ def probe(payload, *, acquire=False, test=False):
             if test:
                 qualify_local_transaction(payload, Path(directory), staged, before, fd, result)
                 require(result.get("local_test_verified") is True, "Local transaction test incomplete")
+                if negative:
+                    qualify_negative_transactions(payload, Path(directory), staged, before, fd, result)
         result["plan"] = plan
         result["plan_sha256"] = hashlib.sha256(
             json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -813,8 +910,9 @@ def probe(payload, *, acquire=False, test=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"]):
+    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"]):
         sys.exit("Unsupported qualification mode")
     print(json.dumps(probe(json.load(sys.stdin),
-                           acquire=sys.argv[1:] in (["--qualify-artifacts"], ["--qualify-install-test"]),
-                           test=sys.argv[1:] == ["--qualify-install-test"])))
+                           acquire=sys.argv[1:] in (["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"]),
+                           test=sys.argv[1:] in (["--qualify-install-test"], ["--qualify-negative-test"]),
+                           negative=sys.argv[1:] == ["--qualify-negative-test"])))
