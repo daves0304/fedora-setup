@@ -148,6 +148,8 @@ class PlanTests(unittest.TestCase):
                         self.assertFalse(report["native_transaction_test_called"])
                         self.assertEqual(report["plan"], [])
                         self.assertFalse(report["approval_required"])
+                        self.assertTrue(report["installed_keys_unchanged"])
+                        self.assertTrue(report["installed_state_matches_plan"])
 
     def test_request_approval_binds_normalized_intent_bytes_reasons_and_state(self):
         from copy import deepcopy
@@ -186,7 +188,7 @@ class PlanTests(unittest.TestCase):
         expected = PLAN.expected_apply_snapshot(before, staged)
         local_plan = [{"nevra": records[0]["nevra"], "sha256": DIGEST, "reason": 7,
                        "reason_matches": True, "exact_local_file": True, "action": "install"}]
-        for case in ("valid", "preview", "wrong_digest", "poststate"):
+        for case in ("valid", "preview", "wrong_digest", "poststate", "receipt_failed"):
             with self.subTest(case=case):
                 result = {"request": request, "request_mode": "preview" if case == "preview" else "apply",
                           "already_present": [], "missing": ["tree"], "plan": records,
@@ -202,7 +204,12 @@ class PlanTests(unittest.TestCase):
                 local.get_transaction_problems.return_value = []
                 local.get_gpg_signature_problems.return_value = []
                 after = before if case == "poststate" else expected
-                with patch.object(PLAN, "snapshot", side_effect=[before, after]), \
+                with tempfile.TemporaryDirectory() as temp, \
+                     patch.object(PLAN, "open_receipt_directory", side_effect=lambda **kw: os.open(temp, os.O_RDONLY)), \
+                     patch.object(PLAN, "begin_request_receipt", side_effect=(
+                         PLAN.PlanError("receipt failed") if case == "receipt_failed" else lambda *a: ("id", "hash"))) as started, \
+                     patch.object(PLAN, "finish_request_receipt") as finished, \
+                     patch.object(PLAN, "snapshot", side_effect=[before, after, after]), \
                      patch.object(PLAN, "validate_local_test_plan"), \
                      patch.object(PLAN, "current_available", return_value=[]), \
                      patch.object(PLAN, "require_live_artifacts"):
@@ -217,7 +224,109 @@ class PlanTests(unittest.TestCase):
                             PLAN.apply_tested_transaction(*args, scope="request")
                         self.assertNotIn("request_apply_verified", result)
                     self.assertEqual(local.run.call_count, int(case in ("valid", "poststate")))
+                    self.assertEqual(started.call_count, int(case in ("valid", "poststate", "receipt_failed")))
+                    self.assertEqual(finished.call_count, int(case in ("valid", "poststate")))
+                    if case in ("valid", "poststate"):
+                        self.assertEqual(finished.call_args.args[2], "verified" if case == "valid" else "not_verified")
                     self.assertEqual(conf.tsflags, ["test"])
+
+    def test_receipt_storage_safe_durable_pair_and_no_overwrite(self):
+        before = ([], ["key"], [FP])
+        request = {"schema": 1, "operation": "ensure_present", "packages": ["tree"]}
+        records = PLAN.records(transaction([item(name="tree")]), 1, 0, binding(), requested=["tree"])
+        staged = [(records[0], Path("/private/tree.rpm"), 7)]
+        data = dict(payload(), request=request)
+        result = {"request": request, "request_mode": "apply", "already_present": [],
+                  "missing": ["tree"], "plan": records, "local_test_verified": True,
+                  "artifacts_verified": True, "local_test_plan": [
+                    {"nevra": records[0]["nevra"], "sha256": DIGEST, "reason": 7,
+                     "reason_matches": True, "exact_local_file": True, "action": "install"}]}
+        result["approval_sha256"] = PLAN.request_approval_digest(data, staged, before, result)
+        expected = PLAN.expected_apply_snapshot(before, staged)
+        with tempfile.TemporaryDirectory() as directory:
+            real_fstat = os.fstat
+            def root_stat(fd):
+                info = list(real_fstat(fd))
+                info[4] = info[5] = 0
+                return os.stat_result(info)
+            with patch.object(PLAN, "RECEIPT_ANCHOR", directory), \
+                 patch.object(PLAN.os, "fstat", side_effect=root_stat):
+                self.assertIsNone(PLAN.open_receipt_directory())
+                self.assertEqual(list(Path(directory).iterdir()), [])
+                fd = PLAN.open_receipt_directory(create=True)
+                try:
+                    receipt = PLAN.begin_request_receipt(fd, data, staged, before, result)
+                    self.assertTrue(result["receipt_started"])
+                    ident, start_hash = receipt
+                    self.assertEqual(PLAN.receipt_inventory(fd)["unfinished"], [ident])
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.begin_request_receipt(fd, data, staged, before, result)
+                    result.update(native_apply_called=True, native_apply_success=True, native_apply_result=0,
+                                  native_apply_transaction_problem_count=0, native_apply_signature_problem_count=0,
+                                  installed_state_matches_plan=True, installed_keys_unchanged=True)
+                    PLAN.finish_request_receipt(fd, receipt, "verified", expected, result)
+                    self.assertTrue(result["receipt_completed"])
+                    report = PLAN.receipt_inventory(fd)
+                    self.assertEqual(report["invalid_count"], 0)
+                    self.assertEqual(report["completed"][0]["installed_nevras"], [records[0]["nevra"]])
+                    self.assertEqual(report["unfinished"], [])
+                    with self.assertRaises(FileExistsError):
+                        PLAN.finish_request_receipt(fd, receipt, "not_verified", before, result)
+                    report = PLAN.receipt_inventory(fd)
+                    self.assertEqual(len(report["completed"]), 1)
+                    # Corrupt the protected finish link; classify rather than adopt.
+                    path = Path(directory).joinpath(*PLAN.RECEIPT_COMPONENTS, ident + ".finished.json")
+                    import json
+                    value = json.loads(path.read_text())
+                    value["started_sha256"] = "0" * 64
+                    path.write_text(json.dumps(value))
+                    self.assertEqual(PLAN.receipt_inventory(fd)["invalid_count"], 1)
+                    with self.assertRaises(PLAN.PlanError):
+                        PLAN.begin_request_receipt(fd, data, staged, before, result)
+                finally:
+                    os.close(fd)
+
+    def test_receipt_directory_refuses_symlink_insecure_mode_and_failed_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            real_fstat = os.fstat
+            def root_stat(fd):
+                info = list(real_fstat(fd))
+                info[4] = info[5] = 0
+                return os.stat_result(info)
+            with patch.object(PLAN, "RECEIPT_ANCHOR", directory), \
+                 patch.object(PLAN.os, "fstat", side_effect=root_stat):
+                child = Path(directory) / PLAN.RECEIPT_COMPONENTS[0]
+                child.symlink_to(directory, target_is_directory=True)
+                with self.assertRaises(OSError):
+                    PLAN.open_receipt_directory(create=True)
+                child.unlink()
+                child.mkdir(mode=0o755)
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.open_receipt_directory(create=True)
+                child.chmod(0o700)
+                fd = PLAN.open_receipt_directory(create=True)
+                try:
+                    ident = "a" * 32
+                    record = PLAN.records(transaction([item(name="tree")]), 1, 0, binding(),
+                                          requested=["tree"])[0]
+                    document = {"approval_schema": 1, "request": {"schema": 1, "operation": "ensure_present",
+                                                               "packages": ["tree"]},
+                                "release": "45", "architecture": "x86_64", "already_present": [],
+                                "missing": ["tree"], "installed_state_sha256": DIGEST, "plan": [record],
+                                "local_test_plan": [{"nevra": record["nevra"], "action": "install",
+                                                     "sha256": DIGEST, "reason": 7,
+                                                     "reason_matches": True, "exact_local_file": True}]}
+                    start = {"schema": 1, "id": ident, "phase": "started",
+                             "approval_document": document, "approval_sha256": PLAN.plan_digest(document),
+                             "expected_post_state_sha256": DIGEST}
+                    start_hash = PLAN.receipt_write(fd, ident, "started", start)
+                    PLAN.finish_request_receipt(fd, (ident, start_hash), "not_verified", None, {})
+                    self.assertEqual(PLAN.receipt_inventory(fd)["failed"], [ident])
+                    storage = Path(directory).joinpath(*PLAN.RECEIPT_COMPONENTS)
+                    (storage / ("b" * 32 + ".started.json")).symlink_to(storage / (ident + ".started.json"))
+                    self.assertEqual(PLAN.receipt_inventory(fd)["invalid_count"], 1)
+                finally:
+                    os.close(fd)
 
     def test_only_verified_fedora_snapshots_bound(self):
         with tempfile.TemporaryDirectory() as directory:

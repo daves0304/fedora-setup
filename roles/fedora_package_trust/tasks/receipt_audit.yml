@@ -1,0 +1,38 @@
+---
+- name: Inspect receipt evidence without creating files or changing packages
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+      - --audit-receipts
+  register: fedora_receipt_audit_result
+  no_log: true
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Require receipt inspection report
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_receipt_audit_result.rc == 0
+      - fedora_receipt_audit_result.stdout | length > 0
+    fail_msg: "BLOCKED: no receipt inspection result; investigate before any apply."
+
+- name: Report safe local receipt evidence (not installed package provenance)
+  ansible.builtin.debug:
+    msg: "{{ fedora_receipt_audit_result.stdout | from_json }}"
+
+- name: Require structurally valid completed receipt evidence and closed gate
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_receipt_audit_result.stdout | from_json).verified is sameas true
+      - (fedora_receipt_audit_result.stdout | from_json).authorization == 'closed'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+    fail_msg: "BLOCKED: unresolved or unreadable local receipt evidence. Do not delete records or retry blindly."

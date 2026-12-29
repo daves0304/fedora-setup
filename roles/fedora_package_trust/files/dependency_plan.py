@@ -1,17 +1,22 @@
 """Explicit package qualification, with one separately pinned specimen apply mode."""
 import base64
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import tempfile
 
 LOCK = "/run/lock/fedora-setup-maintenance.lock"
+RECEIPT_ANCHOR = "/var/lib"
+RECEIPT_COMPONENTS = ("fedora-setup", "package-trust", "receipts")
+MAX_RECEIPT_BYTES = 1024 * 1024
 SPECIMEN = "hello"
 NEGATIVE_CASES = ("unsigned", "unapproved", "tampered")
 # One-time physical acceptance profile, not an arbitrary package install interface.
@@ -659,7 +664,7 @@ def require_pinned_apply_plan(payload, plan, before):
             "Specimen apply is not the explicitly approved absent two-package plan")
 
 
-def request_approval_digest(payload, staged, before, result):
+def request_approval_document(payload, staged, before, result):
     """Bind explicit approval to normalized intent, exact verified bytes/reasons and pre-state."""
     names = validate_request(payload.get("request"))
     present, missing = requested_state(names, before[0], payload["architecture"])
@@ -675,11 +680,15 @@ def request_approval_digest(payload, staged, before, result):
             all(r["reason_matches"] is True and r["exact_local_file"] is True and
                 type(r["reason"]) is int and re.fullmatch(r"[0-9a-f]{64}", r["sha256"])
                 for r in local_plan), "Request approval exact artifact or reason coverage differs")
-    return plan_digest({"approval_schema": 1, "request": result["request"],
-                        "release": payload["release"], "architecture": payload["architecture"],
-                        "already_present": present, "missing": missing,
-                        "installed_state_sha256": plan_digest(before),
-                        "plan": plan, "local_test_plan": local_plan})
+    return {"approval_schema": 1, "request": result["request"],
+            "release": payload["release"], "architecture": payload["architecture"],
+            "already_present": present, "missing": missing,
+            "installed_state_sha256": plan_digest(before),
+            "plan": plan, "local_test_plan": local_plan}
+
+
+def request_approval_digest(payload, staged, before, result):
+    return plan_digest(request_approval_document(payload, staged, before, result))
 
 
 def require_request_approval(payload, staged, before, result):
@@ -693,6 +702,231 @@ def require_request_approval(payload, staged, before, result):
 def expected_apply_snapshot(before, staged):
     return (sorted(before[0] + [record["nevra"] for record, _, _ in staged]),
             before[1], before[2])
+
+
+def open_receipt_directory(*, create=False):
+    """Walk only protected directories, using dirfds and never following symlinks."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(RECEIPT_ANCHOR, flags)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == 0 and info.st_gid == 0 and not info.st_mode & 0o022,
+                "Unsafe receipt storage anchor")
+        for name in RECEIPT_COMPONENTS:
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                os.mkdir(name, mode=0o700, dir_fd=fd)
+                os.fsync(fd)
+                child = os.open(name, flags, dir_fd=fd)
+            try:
+                info = os.fstat(child)
+                require(info.st_uid == 0 and info.st_gid == 0 and
+                        stat.S_IMODE(info.st_mode) == 0o700, "Unsafe receipt directory ownership or mode")
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(fd)
+            fd = child
+        answer, fd = fd, None
+        return answer
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def receipt_write(fd, ident, phase, record):
+    """Publish one immutable-by-convention file, with no overwrite and durable fsync."""
+    require(re.fullmatch(r"[0-9a-f]{32}", ident) and phase in ("started", "finished"),
+            "Invalid receipt identity")
+    data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    require(len(data) <= MAX_RECEIPT_BYTES, "Receipt exceeds size boundary")
+    final = ident + "." + phase + ".json"
+    temporary = "." + ident + "." + phase + ".tmp"
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=fd)
+    try:
+        with os.fdopen(handle, "wb") as output:
+            info = os.fstat(output.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_gid == 0 and
+                    stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+                    "Unsafe receipt writer ownership or mode")
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(temporary, final, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.unlink(temporary, dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+    return hashlib.sha256(data).hexdigest()
+
+
+def receipt_read(fd, name):
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(handle, "rb") as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_gid == 0 and
+                stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and
+                0 < info.st_size <= MAX_RECEIPT_BYTES, "Unsafe receipt file")
+        data = source.read(MAX_RECEIPT_BYTES + 1)
+        require(len(data) == info.st_size, "Receipt size changed")
+    return json.loads(data), hashlib.sha256(data).hexdigest()
+
+
+def validate_receipt_document(document):
+    require(type(document) is dict and set(document) == {
+                "approval_schema", "request", "release", "architecture", "already_present",
+                "missing", "installed_state_sha256", "plan", "local_test_plan"} and
+            type(document["approval_schema"]) is int and document["approval_schema"] == 1,
+            "Receipt approval document schema differs")
+    names = validate_request(document["request"])
+    present, missing = document["already_present"], document["missing"]
+    require(type(present) is list and type(missing) is list and missing and
+            sorted(present + missing) == names and
+            re.fullmatch(r"[0-9a-f]{64}", document["installed_state_sha256"]),
+            "Receipt requested root coverage differs")
+    plan, local = document["plan"], document["local_test_plan"]
+    require(type(plan) is list and type(local) is list and 0 < len(plan) == len(local) <= 100 and
+            len({r["nevra"] for r in plan}) == len(plan) and
+            sorted(r["nevra"] for r in plan) == sorted(r["nevra"] for r in local) and
+            all(sum(r["name"] == name for r in plan) == 1 for name in missing) and
+            all(r["action"] == "install" and r["repository"] in REPOSITORIES and
+                r["publisher_fingerprints"] and
+                all(FINGERPRINT.fullmatch(fp) for fp in r["publisher_fingerprints"]) and
+                re.fullmatch(r"[0-9a-f]{64}", r["publisher_key_sha256"]) for r in plan) and
+            all(r["action"] == "install" and r["reason_matches"] is True and
+                r["exact_local_file"] is True and type(r["reason"]) is int and
+                re.fullmatch(r"[0-9a-f]{64}", r["sha256"]) for r in local),
+            "Receipt exact transaction evidence differs")
+
+
+def receipt_inventory(fd):
+    """Structural local evidence audit, not tamper-proof logging or package adoption."""
+    answer = {"storage_present": fd is not None, "completed": [], "unfinished": [],
+              "failed": [], "invalid_count": 0}
+    if fd is None:
+        return answer
+    entries = os.listdir(fd)
+    require(len(entries) <= 10000, "Receipt inventory exceeds reviewed bound")
+    pairs = {}
+    for name in entries:
+        match = re.fullmatch(r"([0-9a-f]{32})\.(started|finished)\.json", name)
+        if match is None:
+            answer["invalid_count"] += 1
+            continue
+        ident, phase = match.groups()
+        try:
+            value, digest = receipt_read(fd, name)
+            require(type(value) is dict and value.get("schema") == 1 and
+                    value.get("id") == ident and value.get("phase") == phase,
+                    "Receipt envelope mismatch")
+            pairs.setdefault(ident, {})[phase] = (value, digest)
+        except (OSError, ValueError, PlanError, TypeError):
+            answer["invalid_count"] += 1
+    for ident, pair in sorted(pairs.items()):
+        try:
+            require("started" in pair, "Completion has no matching start")
+            start, start_hash = pair["started"]
+            document = start["approval_document"]
+            validate_receipt_document(document)
+            require(start["approval_sha256"] == plan_digest(document) and
+                    re.fullmatch(r"[0-9a-f]{64}", start["expected_post_state_sha256"]),
+                    "Receipt approval or expected state differs")
+            if "finished" not in pair:
+                answer["unfinished"].append(ident)
+                continue
+            finish, _ = pair["finished"]
+            require(finish["started_sha256"] == start_hash, "Receipt start link differs")
+            if finish["outcome"] == "not_verified":
+                answer["failed"].append(ident)
+                continue
+            require(finish["outcome"] == "verified" and finish["native_apply_called"] is True and
+                    finish["native_apply_success"] is True and finish["native_apply_result"] == 0 and
+                    finish["installed_keys_unchanged"] is True and
+                    finish["native_apply_transaction_problem_count"] == 0 and
+                    finish["native_apply_signature_problem_count"] == 0 and
+                    finish["installed_state_matches_plan"] is True and
+                    finish["actual_state_sha256"] == start["expected_post_state_sha256"],
+                    "Receipt completion evidence differs")
+            answer["completed"].append({"id": ident, "approval_sha256": start["approval_sha256"],
+                                        "installed_nevras": sorted(r["nevra"] for r in document["plan"])})
+        except (KeyError, TypeError, ValueError, PlanError):
+            answer["invalid_count"] += 1
+    return answer
+
+
+def receipt_time():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def audit_loginuid():
+    try:
+        value = Path("/proc/self/loginuid").read_text().strip()
+        return int(value) if value.isdecimal() and int(value) < 4294967295 else None
+    except OSError:
+        return None
+
+
+def begin_request_receipt(fd, payload, staged, before, result):
+    audit = receipt_inventory(fd)
+    require(not audit["invalid_count"] and not audit["unfinished"] and not audit["failed"],
+            "Unresolved prior receipt evidence; investigate before any new apply")
+    ident = secrets.token_hex(16)
+    document = request_approval_document(payload, staged, before, result)
+    start = {"schema": 1, "id": ident, "phase": "started", "time_utc": receipt_time(),
+             "channel": "ansible_request_qualification", "audit_loginuid": audit_loginuid(),
+             "effective_uid": os.geteuid(), "approval_document": document,
+             "approval_sha256": result["approval_sha256"],
+             "expected_post_state_sha256": plan_digest(expected_apply_snapshot(before, staged))}
+    require(plan_digest(document) == result["approval_sha256"], "Receipt approval binding differs")
+    digest = receipt_write(fd, ident, "started", start)
+    result.update(receipt_id=ident, receipt_started=True)
+    return ident, digest
+
+
+def finish_request_receipt(fd, receipt, outcome, actual, result):
+    ident, start_hash = receipt
+    record = {"schema": 1, "id": ident, "phase": "finished", "time_utc": receipt_time(),
+              "started_sha256": start_hash, "outcome": outcome,
+              "actual_state_sha256": plan_digest(actual) if actual is not None else None}
+    for field in ("native_apply_called", "native_apply_success", "native_apply_result",
+                  "native_apply_transaction_problem_count", "native_apply_signature_problem_count",
+                  "installed_state_matches_plan", "installed_keys_unchanged"):
+        record[field] = result.get(field)
+    receipt_write(fd, ident, "finished", record)
+    result["receipt_completed"] = True
+
+
+def audit_receipts():
+    report = {"verified": False, "authorization": "closed", "stage": "receipt inventory"}
+    lock = directory = None
+    try:
+        require(os.geteuid() == 0, "Root required for protected receipt inspection")
+        # Read only: if lock is absent, no writer can be assumed; refuse rather
+        # than create it in an inventory command.
+        lock = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(lock)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and
+                not info.st_mode & 0o022, "Unsafe maintenance lock")
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        directory = open_receipt_directory()
+        report.update(receipt_inventory(directory))
+        report["verified"] = not (report["invalid_count"] or report["unfinished"] or report["failed"])
+        report["stage"] = "complete"
+    except (OSError, PlanError, ValueError) as exc:
+        report["error"] = str(exc) if isinstance(exc, PlanError) else type(exc).__name__
+    finally:
+        if directory is not None:
+            os.close(directory)
+        if lock is not None:
+            os.close(lock)
+    return report
 
 
 def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, repo_api,
@@ -732,6 +966,7 @@ def apply_tested_transaction(payload, base, local, conf, settings, base_api, rep
             not current_available(base, repo_api), "Tested settings changed before apply")
     # The only intentional change to the tested native Base: remove test-only
     # flags for this one explicit invocation. Never set a signature bypass.
+    receipt_fd = receipt = None
     try:
         conf.tsflags = []
         require(not list(conf.tsflags) and
@@ -740,6 +975,11 @@ def apply_tested_transaction(payload, base, local, conf, settings, base_api, rep
                 not current_available(base, repo_api), "Effective specimen apply policy differs")
         result["apply_flags"] = list(conf.tsflags)
         result["apply_available_repositories"] = []
+        if scope == "request":
+            result["stage"] = "persist protected approved request receipt before native apply"
+            result["receipt_storage_touched"] = True
+            receipt_fd = open_receipt_directory(create=True)
+            receipt = begin_request_receipt(receipt_fd, payload, staged, before, result)
         result["stage"] = "execute exact authorised " + scope + " transaction"
         result["native_apply_called"] = True
         outcome = local.run()
@@ -761,8 +1001,24 @@ def apply_tested_transaction(payload, base, local, conf, settings, base_api, rep
                 result["installed_state_matches_plan"] is True,
                 "Actual transaction outcome differs; inspect state before any retry")
         require_live_artifacts(staged, fd)
+        if receipt is not None:
+            result["stage"] = "persist verified request completion"
+            finish_request_receipt(receipt_fd, receipt, "verified", after, result)
         result[scope + "_apply_verified"] = True
+    except BaseException:
+        if receipt is not None and not result.get("receipt_completed"):
+            try:
+                try:
+                    actual = snapshot(fd)
+                except Exception:
+                    actual = None
+                finish_request_receipt(receipt_fd, receipt, "not_verified", actual, result)
+            except Exception:
+                result["receipt_completion_failed"] = True
+        raise
     finally:
+        if receipt_fd is not None:
+            os.close(receipt_fd)
         conf.tsflags = ["test"]
 
 
@@ -1108,6 +1364,8 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False, pr
         else:
             require(snapshot(fd) == before, "Installed package or key listing changed")
             result["installed_state_unchanged"] = True
+            if general and no_op:
+                result.update(installed_keys_unchanged=True, installed_state_matches_plan=True)
         result["verified"] = True
         result["stage"] = "complete"
     except PlanError as exc:
@@ -1128,7 +1386,9 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False, pr
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args == ["--validate-request"]:
+    if args == ["--audit-receipts"]:
+        print(json.dumps(audit_receipts()))
+    elif args == ["--validate-request"]:
         try:
             print(json.dumps({"valid": True, "packages": validate_request(json.load(sys.stdin))}))
         except (PlanError, ValueError):
