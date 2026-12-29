@@ -35,4 +35,4 @@ fedora_base_packages:
   - openssh-server
   - firewalld
   - git
-  - vim
+  - vim-enhanced

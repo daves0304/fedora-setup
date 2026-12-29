@@ -11,12 +11,12 @@ def read(path):
 
 
 class WorkstationPackageProfileTests(unittest.TestCase):
-    def test_intent_split_preserves_previous_desired_packages(self):
+    def test_intent_split_preserves_desired_features_with_exact_rpm_names(self):
         common = read("inventory/group_vars/fedora.yml")["fedora_base_packages"]
         workstation = read("inventory/group_vars/fedora_workstation.yml")
         desktop = workstation["fedora_workstation_desktop_packages"]
         access = workstation["fedora_workstation_accessibility_packages"]
-        self.assertEqual(set(common), {"openssh-server", "firewalld", "git", "vim"})
+        self.assertEqual(set(common), {"openssh-server", "firewalld", "git", "vim-enhanced"})
         self.assertEqual(set(desktop), {"ptyxis"})
         self.assertEqual(set(access), {"orca", "speech-dispatcher"})
         self.assertEqual(len(set(common + desktop + access)), len(common + desktop + access))
