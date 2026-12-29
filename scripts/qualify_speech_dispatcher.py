@@ -14,6 +14,14 @@ DISPATCHER = Path("/usr/bin/speech-dispatcher")
 DUMMY = Path("/usr/lib64/speech-dispatcher-modules/sd_dummy")
 MODULE = "qualification-dummy"
 LOG_TAIL_BYTES = 2048
+NULL_PCM = "qualification_null"
+
+
+def write_null_audio_config(root):
+    """Provide only an ALSA null PCM; no desktop socket or hardware device."""
+    config = root / "alsa.conf"
+    config.write_text(f"pcm.{NULL_PCM} {{ type null }}\n", encoding="ascii")
+    return config
 
 
 class QualificationError(RuntimeError):
@@ -119,15 +127,19 @@ def qualify():
         )
         (root / "config" / "speechd.conf").write_text(
             'LogLevel 4\n'
+            'AudioOutputMethod "alsa"\n'
+            f'AudioALSADevice "{NULL_PCM}"\n'
             'AddModule "qualification-dummy" "sd_dummy" "qualification-dummy.conf"\n'
             'DefaultModule qualification-dummy\n', encoding="ascii"
         )
+        alsa_config = write_null_audio_config(root)
         env = {
             "PATH": "/usr/bin:/usr/sbin", "LANG": "C.UTF-8",
             "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "config"),
             "XDG_CACHE_HOME": str(root / "cache"),
             "XDG_DATA_HOME": str(root / "data"),
             "XDG_RUNTIME_DIR": str(root / "runtime"),
+            "ALSA_CONFIG_PATH": str(alsa_config),
         }
         endpoint = root / "speechd.sock"
         with (root / "launcher.log").open("wb") as log:
@@ -153,6 +165,7 @@ def qualify():
                 raise QualificationError(str(failure), exit_code,
                                          collect_diagnostics(root)) from failure
     return {"passed": True, "modules": modules, "scope": "private_unix_socket_list_only",
+            "audio_target": "private_alsa_null",
             "speech_requested": False, "activation_authorized": False}
 
 

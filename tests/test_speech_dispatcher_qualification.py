@@ -45,3 +45,10 @@ class DispatcherQualificationTests(unittest.TestCase):
             self.assertTrue(result["launcher.log"].endswith("end"))
             self.assertEqual(result["logs/dummy.log"], "startup refused")
             self.assertNotIn("logs/qualification-dummy.log", result)
+
+    def test_audio_configuration_is_null_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = PROBE.write_null_audio_config(root)
+            self.assertEqual(config.parent, root)
+            self.assertEqual(config.read_text(), "pcm.qualification_null { type null }\n")
