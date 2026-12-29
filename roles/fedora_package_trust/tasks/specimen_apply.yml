@@ -1,0 +1,54 @@
+---
+- name: Require explicit specimen apply approval and closed broad package gate
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not ansible_check_mode
+      - (specimen_approved_plan_sha256 | default('')) == '31daea6f1eb6598a358b63f9a2c2e7359b320da363d538a91ef5d6929cd30e8a'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+
+- name: Verify and execute only the exact approved specimen transaction
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+      - --apply-specimen
+    stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture'], 'approved_plan_sha256': specimen_approved_plan_sha256} | to_json }}"
+  environment:
+    LC_ALL: C
+  register: fedora_specimen_apply_result
+  no_log: true
+  failed_when: false
+  changed_when: fedora_specimen_apply_result.rc != 0 or (fedora_specimen_apply_result.stdout | from_json).native_apply_called | default(false)
+
+- name: Require specimen worker returned a report
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_specimen_apply_result.rc == 0
+      - fedora_specimen_apply_result.stdout | length > 0
+    fail_msg: "BLOCKED: no specimen apply report; actual state unknown, inspect installed packages before any retry."
+
+- name: Report safe specimen apply evidence
+  ansible.builtin.debug:
+    msg: "{{ fedora_specimen_apply_result.stdout | from_json }}"
+
+- name: Require actual specimen transaction outcome and closed broad package gate
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (fedora_specimen_apply_result.stdout | from_json).verified is sameas true
+      - (fedora_specimen_apply_result.stdout | from_json).specimen_apply_verified is sameas true
+      - (fedora_specimen_apply_result.stdout | from_json).native_apply_called is sameas true
+      - (fedora_specimen_apply_result.stdout | from_json).native_apply_success is sameas true
+      - (fedora_specimen_apply_result.stdout | from_json).installed_state_matches_plan is sameas true
+      - (fedora_specimen_apply_result.stdout | from_json).installed_keys_unchanged is sameas true
+      - (fedora_specimen_apply_result.stdout | from_json).authorization == 'closed'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+    fail_msg: "BLOCKED: specimen apply not verified; inspect reported stage and installed state before any retry. General package gate remains closed."

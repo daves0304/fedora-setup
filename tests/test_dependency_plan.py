@@ -557,12 +557,13 @@ class PlanTests(unittest.TestCase):
             artifact = root / "artifact-0" / "hello.rpm"
             artifact.parent.mkdir()
             staged = [(record, artifact, 7)]
-            for outcome, negative, problems, accepted in (
-                    (0, None, [], True), (4, None, [], False),
-                    (6, "unsigned", ["exact"], True), (0, "unsigned", [], False),
-                    (4, "unsigned", ["exact"], False),
-                    (6, "unsigned", ["unrelated"], False),
-                    (6, "unsigned", [], False)):
+            for outcome, negative, problems, accepted, apply in (
+                    (0, None, [], True, False), (4, None, [], False, False),
+                    (6, "unsigned", ["exact"], True, False), (0, "unsigned", [], False, False),
+                    (4, "unsigned", ["exact"], False, False),
+                    (6, "unsigned", ["unrelated"], False, False),
+                    (6, "unsigned", [], False, False), (0, None, [], True, True),
+                    (4, None, [], False, True)):
                 with self.subTest(outcome=outcome, negative=negative, problems=problems):
                     conf = SimpleNamespace(installroot="/", pkg_gpgcheck=True, localpkg_gpgcheck=True,
                                            tsflags=[], skip_system_repo_lock=False)
@@ -599,7 +600,14 @@ class PlanTests(unittest.TestCase):
                     result = {"module_witness_build_reviewed": True,
                               "artifacts_verified": negative is None,
                               "original_artifacts_verified": negative is not None}
+                    def handoff(p, b, txn, config, *args):
+                        self.assertIs(b, base)
+                        self.assertIs(txn, local)
+                        self.assertIs(config, conf)
+                        local.test.assert_called_once_with()
+                        base.unlock_system_repo.assert_not_called()
                     with patch.dict(sys.modules, modules), \
+                         patch.object(PLAN, "apply_exact_tested_specimen", side_effect=handoff) as consumer, \
                          patch.object(PLAN, "snapshot", return_value=before), \
                          patch.object(PLAN, "artifact_digests", return_value=DIGEST), \
                          patch.object(PLAN, "current_available", return_value=[]), \
@@ -608,13 +616,14 @@ class PlanTests(unittest.TestCase):
                         verified = "negative_test_verified" if negative else "local_test_verified"
                         if accepted:
                             PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result,
-                                                           negative_case=negative)
+                                                           negative_case=negative, apply=apply)
                             self.assertTrue(result[verified])
                         else:
                             with self.assertRaises(PLAN.PlanError):
                                 PLAN.qualify_local_transaction(payload(), root, staged, before, 3, result,
-                                                               negative_case=negative)
+                                                               negative_case=negative, apply=apply)
                             self.assertNotIn(verified, result)
+                        self.assertEqual(consumer.call_count, int(apply and accepted))
                     sack.create_repos_from_system_configuration.assert_not_called()
                     sack.load_repos.assert_called_once_with(5)
                     sack.add_cmdline_packages.assert_called_once_with([str(artifact)], True)
@@ -623,6 +632,81 @@ class PlanTests(unittest.TestCase):
                     local.run.assert_not_called()
                     local.download.assert_not_called()
                     base.unlock_system_repo.assert_called_once_with()
+
+    def test_pinned_apply_requires_explicit_digest_and_exact_absent_plan(self):
+        records = [{"nevra": n} for n in PLAN.P6_NEVRAS]
+        digest = PLAN.plan_digest(records)
+        before = ([], [], [FP])
+        data = dict(payload(), approved_plan_sha256=digest)
+        with patch.object(PLAN, "P6_PLAN_SHA256", digest):
+            PLAN.require_pinned_apply_plan(data, records, before)
+            for bad_data, bad_records, bad_before in (
+                    (payload(), records, before),
+                    (dict(data, release="44"), records, before),
+                    (data, records[:1], before),
+                    (data, records, ([PLAN.P6_NEVRAS[0]], [], [FP])),
+                    (data, [dict(records[0], action="remove"), records[1]], before)):
+                with self.assertRaises(PLAN.PlanError):
+                    PLAN.require_pinned_apply_plan(bad_data, bad_records, bad_before)
+        with patch.object(PLAN.os, "open") as op:
+            self.assertFalse(PLAN.probe(payload(), acquire=True, test=True, apply=True)["verified"])
+            self.assertFalse(PLAN.probe(dict(payload(), approved_plan_sha256=PLAN.P6_PLAN_SHA256),
+                                        acquire=True, test=True, negative=True, apply=True)["verified"])
+            op.assert_not_called()
+
+    def test_actual_apply_same_tested_transaction_and_exact_poststate(self):
+        staged = [({"nevra": n}, Path("/private") / (n + ".rpm"), 7) for n in PLAN.P6_NEVRAS]
+        before = (["base-0:1-1.fc45.x86_64"], ["key"], [FP])
+        expected = PLAN.expected_apply_snapshot(before, staged)
+        settings = {"cacheonly": "all", "plugins": False, "auto_import_local_keys": False}
+        for case in ("success", "test_missing", "state_drift", "flags_changed",
+                     "plan_changed", "run_failed", "extra_package", "key_changed"):
+            with self.subTest(case=case):
+                conf = SimpleNamespace(**settings, tsflags=["test"], installroot="/",
+                                       pkg_gpgcheck=True, localpkg_gpgcheck=True)
+                local = Mock()
+                local.get_transaction_problems.return_value = []
+                local.get_gpg_signature_problems.return_value = []
+                result = {"local_test_verified": case != "test_missing",
+                          "native_transaction_test_success": True, "artifacts_verified": True,
+                          "module_witness_build_reviewed": True, "local_test_plan": ["exact"]}
+                if case == "flags_changed":
+                    conf.tsflags = ["test", "nocrypto"]
+                after = (expected[0]+["unexpected"], expected[1], expected[2]) if case == "extra_package" else expected
+                if case == "key_changed":
+                    after = (expected[0], ["different"], expected[2])
+                initial = ([], [], []) if case == "state_drift" else before
+                def native_run():
+                    self.assertEqual(conf.tsflags, [])
+                    self.assertTrue(conf.pkg_gpgcheck)
+                    self.assertTrue(conf.localpkg_gpgcheck)
+                    self.assertFalse(conf.auto_import_local_keys)
+                    return 5 if case == "run_failed" else 0
+                local.run.side_effect = native_run
+                def validate(tx, base, base_api, repo_api, txn_api, files, evidence):
+                    self.assertIs(tx, local)
+                    evidence["local_test_plan"] = ["different" if case == "plan_changed" else "exact"]
+                with patch.object(PLAN, "require_pinned_apply_plan"), \
+                     patch.object(PLAN, "snapshot", side_effect=[initial, after]), \
+                     patch.object(PLAN, "validate_local_test_plan", side_effect=validate), \
+                     patch.object(PLAN, "current_available", return_value=[]), \
+                     patch.object(PLAN, "require_live_artifacts"):
+                    args = (payload(), Mock(), local, conf, settings,
+                            SimpleNamespace(Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0)),
+                            Mock(), Mock(), staged, before, 3, result)
+                    if case == "success":
+                        PLAN.apply_exact_tested_specimen(*args)
+                        self.assertTrue(result["specimen_apply_verified"])
+                        self.assertTrue(result["installed_state_matches_plan"])
+                    else:
+                        with self.assertRaises(PLAN.PlanError):
+                            PLAN.apply_exact_tested_specimen(*args)
+                        self.assertNotIn("specimen_apply_verified", result)
+                    if case in ("success", "run_failed", "extra_package", "key_changed"):
+                        local.run.assert_called_once_with()
+                        self.assertEqual(conf.tsflags, ["test"])
+                    else:
+                        local.run.assert_not_called()
 
     def test_negative_bundle_requires_exact_original_and_unapproved_signer(self):
         import base64

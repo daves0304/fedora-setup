@@ -1,0 +1,45 @@
+---
+- name: Qualify one explicitly approved real Fedora specimen installation
+  hosts: fedora
+  gather_facts: true
+  vars:
+    fedora_provider_capability_profile: runtime
+  tasks:
+    - name: Initialise closed package operation gate
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: initialise.yml
+
+    - name: Require mandatory SELinux baseline
+      ansible.builtin.import_role:
+        name: linux_selinux
+
+    - name: Inspect candidate provider capabilities
+      ansible.builtin.import_role:
+        name: fedora_package_trust
+        tasks_from: provider_capabilities.yml
+
+    - name: Require explicit approval of the accepted specimen plan before normal execution
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - (specimen_approved_plan_sha256 | default('')) == '31daea6f1eb6598a358b63f9a2c2e7359b320da363d538a91ef5d6929cd30e8a'
+        fail_msg: "BLOCKED: explicit approval of the exact P6 specimen plan required."
+      when: not ansible_check_mode
+
+    - name: Report check-mode boundary
+      ansible.builtin.debug:
+        msg: "CHECK: publisher acquisition, cached dependency resolution, RPM acquisition and native test and actual install skipped; gate closed."
+      when: ansible_check_mode
+
+    - name: Verify publisher candidates
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: validate.yml
+      when: not ansible_check_mode
+
+    - name: Qualify exact local RPM specimen actual installation
+      ansible.builtin.include_role:
+        name: fedora_package_trust
+        tasks_from: specimen_apply.yml
+      when: not ansible_check_mode

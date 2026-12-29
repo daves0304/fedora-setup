@@ -1,4 +1,4 @@
-"""Explicit cache-only install-plan qualification; contains no execution path."""
+"""Explicit package qualification, with one separately pinned specimen apply mode."""
 import base64
 import fcntl
 import hashlib
@@ -14,6 +14,9 @@ import tempfile
 LOCK = "/run/lock/fedora-setup-maintenance.lock"
 SPECIMEN = "hello"
 NEGATIVE_CASES = ("unsigned", "unapproved", "tampered")
+# One-time physical acceptance profile, not an arbitrary package install interface.
+P6_PLAN_SHA256 = "31daea6f1eb6598a358b63f9a2c2e7359b320da363d538a91ef5d6929cd30e8a"
+P6_NEVRAS = ("hello-0:2.12.3-2.fc45.x86_64", "info-0:7.3-3.fc45.x86_64")
 REPOSITORIES = {"fedora", "updates"}
 FINGERPRINT = re.compile(r"[0-9a-f]{40}")
 CHECKSUM_LENGTHS = {"sha256": 64, "sha384": 96, "sha512": 128}
@@ -609,14 +612,89 @@ def require_live_artifacts(staged, fd, negative_case=None):
                     "Exact local RPM not verified by existing live keyring")
 
 
-def qualify_local_transaction(payload, root, staged, before, fd, result, *, negative_case=None):
-    """A fresh local-only Base and write lock, using only Transaction.test()."""
+def plan_digest(plan):
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def require_pinned_apply_plan(payload, plan, before):
+    require(payload.get("approved_plan_sha256") == P6_PLAN_SHA256 and
+            payload["release"] == "45" and payload["architecture"] == "x86_64" and
+            tuple(sorted(r["nevra"] for r in plan)) == P6_NEVRAS and
+            plan_digest(plan) == P6_PLAN_SHA256 and
+            not any(r["nevra"] in before[0] for r in plan),
+            "Specimen apply is not the explicitly approved absent two-package plan")
+
+
+def expected_apply_snapshot(before, staged):
+    return (sorted(before[0] + [record["nevra"] for record, _, _ in staged]),
+            before[1], before[2])
+
+
+def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, repo_api,
+                                transaction_api, staged, before, fd, result):
+    """Consume the narrow one-shot authorization while still under both locks."""
+    plan = sorted((r for r, _, _ in staged), key=lambda r: r["nevra"])
+    require_pinned_apply_plan(payload, plan, before)
+    require(result.get("local_test_verified") is True and
+            result.get("native_transaction_test_success") is True and
+            result.get("artifacts_verified") is True and
+            result.get("module_witness_build_reviewed") is True and
+            not result.get("native_apply_called"), "Positive local test not established")
+    result["stage"] = "revalidate exact tested transaction immediately before apply"
+    require(snapshot(fd) == before, "Installed state changed before apply")
+    previous = result["local_test_plan"]
+    validate_local_test_plan(local, base, base_api, repo_api, transaction_api, staged, result)
+    require(result["local_test_plan"] == previous, "Exact tested transaction plan changed")
+    require_live_artifacts(staged, fd)
+    require(list(conf.tsflags) == ["test"] and
+            all(getattr(conf, name) == value for name, value in settings.items()) and
+            conf.pkg_gpgcheck and conf.localpkg_gpgcheck and conf.installroot == "/" and
+            not current_available(base, repo_api), "Tested settings changed before apply")
+    # The only intentional change to the tested native Base: remove test-only
+    # flags for this one explicit invocation. Never set a signature bypass.
+    try:
+        conf.tsflags = []
+        require(not list(conf.tsflags) and
+                all(getattr(conf, name) == value for name, value in settings.items()) and
+                conf.pkg_gpgcheck and conf.localpkg_gpgcheck and conf.installroot == "/" and
+                not current_available(base, repo_api), "Effective specimen apply policy differs")
+        result["apply_flags"] = list(conf.tsflags)
+        result["apply_available_repositories"] = []
+        result["stage"] = "execute exact authorised specimen transaction"
+        result["native_apply_called"] = True
+        outcome = local.run()
+        result["native_apply_result"] = outcome if type(outcome) is int else None
+        result["native_apply_success"] = outcome == base_api.Transaction.TransactionRunResult_SUCCESS
+        result["native_apply_transaction_problem_count"] = action_count(local.get_transaction_problems())
+        result["native_apply_signature_problem_count"] = action_count(local.get_gpg_signature_problems())
+        result["stage"] = "verify actual installed state against approved plan"
+        after = snapshot(fd)
+        expected = expected_apply_snapshot(before, staged)
+        result["installed_state_unchanged"] = after == before
+        result["installed_state_matches_plan"] = after == expected
+        result["installed_keys_unchanged"] = after[1:] == before[1:]
+        result["installed_specimen_nevras"] = sorted(r["nevra"] for r, _, _ in staged
+                                                    if r["nevra"] in after[0])
+        require(result["native_apply_success"] is True and
+                result["native_apply_transaction_problem_count"] == 0 and
+                result["native_apply_signature_problem_count"] == 0 and
+                result["installed_state_matches_plan"] is True,
+                "Actual transaction outcome differs; inspect state before any retry")
+        require_live_artifacts(staged, fd)
+        result["specimen_apply_verified"] = True
+    finally:
+        conf.tsflags = ["test"]
+
+
+def qualify_local_transaction(payload, root, staged, before, fd, result, *, negative_case=None, apply=False):
+    """Fresh local-only Base and write lock; only pinned explicit P6 may apply."""
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
     import libdnf5.transaction as transaction_api
     import libdnf5.utils as utils_api
 
     require(negative_case is None or negative_case in NEGATIVE_CASES, "Unknown negative case")
+    require(not apply or negative_case is None, "Negative specimens cannot enter apply path")
     require(result.get("module_witness_build_reviewed") is True and
             (result.get("artifacts_verified") is True if negative_case is None else
              result.get("original_artifacts_verified") is True) and staged,
@@ -714,6 +792,9 @@ def qualify_local_transaction(payload, root, staged, before, fd, result, *, nega
         require(snapshot(fd) == before, "Installed package or key identity changed in local test")
         require_live_artifacts(staged, fd, negative_case)
         result["local_test_verified" if negative_case is None else "negative_test_verified"] = True
+        if apply:
+            apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, repo_api,
+                                        transaction_api, staged, before, fd, result)
     finally:
         base.unlock_system_repo()
 
@@ -841,13 +922,16 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
         base.unlock_system_repo()
 
 
-def probe(payload, *, acquire=False, test=False, negative=False):
+def probe(payload, *, acquire=False, test=False, negative=False, apply=False):
     result = {"verified": False, "authorization": "closed", "stage": "initialisation",
               "specimen": SPECIMEN, "metadata_only": not acquire, "lock_acquired": False,
               "native_lock_acquired": False, "installed_state_unchanged": False}
     fd = None
     before = None
     try:
+        require(not apply or (test and acquire and not negative and
+                payload.get("approved_plan_sha256") == P6_PLAN_SHA256),
+                "Explicit pinned specimen apply approval required")
         require(not negative or (test and acquire), "Negative qualification requires positive test")
         require(not test or acquire, "Local transaction test requires artifact qualification")
         require(os.geteuid() == 0, "Root required for protected plan")
@@ -880,17 +964,23 @@ def probe(payload, *, acquire=False, test=False, negative=False):
             plan = resolve(payload, bindings, result, **options)
             require(not acquire or result.get("artifacts_verified") is True,
                     "Artifact verification not complete")
+            result["plan"] = plan
+            result["plan_sha256"] = plan_digest(plan)
+            if apply:
+                require_pinned_apply_plan(payload, plan, before)
             if test:
-                qualify_local_transaction(payload, Path(directory), staged, before, fd, result)
+                qualify_local_transaction(payload, Path(directory), staged, before, fd, result, apply=apply)
                 require(result.get("local_test_verified") is True, "Local transaction test incomplete")
                 if negative:
                     qualify_negative_transactions(payload, Path(directory), staged, before, fd, result)
-        result["plan"] = plan
-        result["plan_sha256"] = hashlib.sha256(
-            json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         result["stage"] = "compare live state"
-        require(snapshot(fd) == before, "Installed package or key listing changed")
-        result["installed_state_unchanged"] = True
+        if apply:
+            require(result.get("specimen_apply_verified") is True and
+                    snapshot(fd) == expected_apply_snapshot(before, staged),
+                    "Specimen post-apply state differs; inspect before retry")
+        else:
+            require(snapshot(fd) == before, "Installed package or key listing changed")
+            result["installed_state_unchanged"] = True
         result["verified"] = True
         result["stage"] = "complete"
     except PlanError as exc:
@@ -910,9 +1000,10 @@ def probe(payload, *, acquire=False, test=False, negative=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"]):
+    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"], ["--apply-specimen"]):
         sys.exit("Unsupported qualification mode")
     print(json.dumps(probe(json.load(sys.stdin),
-                           acquire=sys.argv[1:] in (["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"]),
-                           test=sys.argv[1:] in (["--qualify-install-test"], ["--qualify-negative-test"]),
-                           negative=sys.argv[1:] == ["--qualify-negative-test"])))
+                           acquire=sys.argv[1:] in (["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"], ["--apply-specimen"]),
+                           test=sys.argv[1:] in (["--qualify-install-test"], ["--qualify-negative-test"], ["--apply-specimen"]),
+                           negative=sys.argv[1:] == ["--qualify-negative-test"],
+                           apply=sys.argv[1:] == ["--apply-specimen"])))
