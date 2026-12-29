@@ -82,3 +82,5 @@ P11 tests in `test_workstation_package_profile.py` verify unchanged profile inte
 P12 `test_accessibility_speech_profile.py` asserts the experimental runtime remains outside normal site and package lists and that preview/apply route through the explicit trusted provider entrypoints. Physical runtime and model tests remain separate.
 
 P13 `test_piper_voice_candidate.py` tests the exact manifest shape, known blob digest calculation, size/hash mismatch and HTTPS URL validation offline. Staging on Fedora separately exercises public artifact downloads; no inference or live settings.
+
+P13 `test_piper_inference.py` verifies SHA256-protected private file copies, tamper/symlink denial, WAV format/non-silence and pinned qualification policy without invoking Piper. Live timing and auditory acceptance still require workstation testing.
