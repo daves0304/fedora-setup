@@ -60,6 +60,92 @@ class FakeDownloadCallbacks:
 
 
 class PlanTests(unittest.TestCase):
+    def test_request_schema_literal_names_and_modes(self):
+        good = {"schema": 1, "operation": "ensure_present", "packages": ["tree", "hello"]}
+        self.assertEqual(PLAN.validate_request(good), ["hello", "tree"])
+        for bad in (None, dict(good, schema=True), dict(good, schema=2),
+                    dict(good, operation="remove"), dict(good, mode="apply"),
+                    dict(good, repositories=["fedora"]), dict(good, packages="tree"),
+                    dict(good, packages=[]), dict(good, packages=["tree"] * 2),
+                    dict(good, packages=["@group"]), dict(good, packages=["foo*"]),
+                    dict(good, packages=["https://example.test/x.rpm"]),
+                    dict(good, packages=["/tmp/x"]), dict(good, packages=["x.RPM"]),
+                    dict(good, packages=["-y"]), dict(good, packages=["gpg-pubkey"]),
+                    dict(good, packages=["foo:1"]), dict(good, packages=[123]),
+                    dict(good, packages=["foo bar"]), dict(good, packages=["a" * 129])):
+            with self.subTest(bad=bad), self.assertRaises(PLAN.PlanError):
+                PLAN.validate_request(bad)
+        with patch.object(PLAN.os, "open") as op:
+            self.assertFalse(PLAN.probe(dict(payload(), request=good), preview=True)["verified"])
+            self.assertFalse(PLAN.probe(dict(payload(), request=good), preview=True,
+                                        acquire=True, test=True, apply=True)["verified"])
+            self.assertFalse(PLAN.probe(dict(payload(), request=good), preview=True,
+                                        acquire=True, test=True, negative=True)["verified"])
+            op.assert_not_called()
+
+    def test_request_installed_exact_name_and_architecture(self):
+        installed = ["hello-0:1-2.fc45.x86_64", "tree-extra-0:1-2.fc45.noarch",
+                     "info-0:2-1.fc45.noarch"]
+        self.assertEqual(PLAN.requested_state(["hello", "info", "tree"], installed, "x86_64"),
+                         (["hello", "info"], ["tree"]))
+        with self.assertRaises(PLAN.PlanError):
+            PLAN.requested_state(["hello"], ["hello-0:1-2.fc45.i686"], "x86_64")
+
+    def test_request_plan_requires_each_literal_root_and_correct_arch(self):
+        roots = ["tree", "jq"]
+        tx = transaction([item(name="tree"), item(name="jq"), item(name="dep")])
+        result = PLAN.records(tx, 1, 0, binding(), requested=roots, architecture="x86_64")
+        self.assertEqual([r["name"] for r in result], ["dep", "jq", "tree"])
+        for bad in (transaction([item(name="tree"), item(name="jq-provider")]),
+                    transaction([item(name="tree"), item(name="jq", nevra="jq-0:1-1.fc45.i686")]),
+                    transaction([item(name="tree"), item(name="jq"), item(name="gpg-pubkey")]),
+                    transaction([item(name="tree"), item(name="jq", action=2)])):
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.records(bad, 1, 0, binding(), requested=roots, architecture="x86_64")
+
+    def test_generic_preview_noop_and_mixed_missing_roots(self):
+        before = (["hello-0:1-1.fc45.x86_64", "info-0:1-1.fc45.noarch"], ["key"], [FP])
+        with tempfile.TemporaryDirectory() as directory:
+            lock = str(Path(directory) / "shared.lock")
+            real_fstat = os.fstat
+            def root_stat(fd):
+                info = list(real_fstat(fd))
+                info[4] = 0
+                return os.stat_result(info)
+            for names, missing in ((["hello", "info"], []), (["hello", "tree", "jq"], ["jq", "tree"])):
+                def solve(p, b, report, **kwargs):
+                    self.assertEqual(kwargs["requested"], missing)
+                    with open(lock, "r+") as h:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not missing:
+                        self.assertNotIn("artifact_context", kwargs)
+                        return []
+                    report["artifacts_verified"] = True
+                    return PLAN.records(transaction([item(name=n) for n in missing]), 1, 0,
+                                        binding(), requested=missing)
+                def test(p, root, staged, b, fd, report, **opts):
+                    self.assertEqual(opts, {"apply": False, "requested": missing})
+                    report.update(local_test_verified=True, native_transaction_test_called=True)
+                request = {"schema": 1, "operation": "ensure_present", "packages": names}
+                with patch.object(PLAN, "LOCK", lock), patch.object(PLAN.os, "geteuid", return_value=0), \
+                     patch.object(PLAN.os, "fstat", side_effect=root_stat), \
+                     patch.object(PLAN, "snapshot", return_value=before), \
+                     patch.object(PLAN, "resolve", side_effect=solve), \
+                     patch.object(PLAN, "qualify_local_transaction", side_effect=test) as local:
+                    report = PLAN.probe(dict(payload(), request=request), acquire=True, test=True, preview=True)
+                    self.assertTrue(report["verified"], report)
+                    self.assertEqual(report["missing"], missing)
+                    self.assertIs(report["no_op"], not missing)
+                    self.assertFalse(report["native_apply_called"])
+                    self.assertTrue(report["installed_state_unchanged"])
+                    self.assertEqual(report["authorization"], "closed")
+                    self.assertEqual(local.call_count, int(bool(missing)))
+                    if not missing:
+                        self.assertFalse(report["artifacts_verified"])
+                        self.assertFalse(report["native_transaction_test_called"])
+                        self.assertEqual(report["plan"], [])
+
     def test_only_verified_fedora_snapshots_bound(self):
         with tempfile.TemporaryDirectory() as directory:
             result = PLAN.validated_snapshots(payload(), directory)
@@ -259,6 +345,56 @@ class PlanTests(unittest.TestCase):
         plan.download.assert_not_called()
         plan.run.assert_not_called()
         plan.test.assert_not_called()
+
+    def test_generic_solver_multiple_names_and_noop(self):
+        conf = SimpleNamespace(installroot="/", pkg_gpgcheck=True, localpkg_gpgcheck=True)
+        base = Mock()
+        base.get_config.return_value = conf
+        base.get_vars.return_value.get_value.side_effect = {"releasever": "45", "arch": "x86_64"}.__getitem__
+        base.lock_system_repo.return_value = True
+        goal = Mock()
+        goal.get_allow_erasing.return_value = False
+        plan = transaction([item(name="tree"), item(name="jq")])
+        plan.download = Mock()
+        plan.run = Mock()
+        plan.test = Mock()
+        goal.resolve.return_value = plan
+        base_api = SimpleNamespace(Base=lambda: base, Goal=lambda _: goal, GoalProblem_NO_PROBLEM=0)
+        repo_api = SimpleNamespace()
+        txn_api = SimpleNamespace(TransactionItemAction_INSTALL=1)
+        utils_api = SimpleNamespace(LockAccess_READ=1, LockBlocking_NON_BLOCKING=2)
+        package = SimpleNamespace(base=base_api, repo=repo_api, transaction=txn_api, utils=utils_api)
+        modules = {"libdnf5": package, "libdnf5.base": base_api, "libdnf5.repo": repo_api,
+                   "libdnf5.transaction": txn_api, "libdnf5.utils": utils_api}
+        repo = Mock()
+        repo.get_id.return_value = "fedora"
+        repo.is_enabled.return_value = True
+        with patch.dict(sys.modules, modules), patch.object(PLAN, "restrict_repos", return_value=[]), \
+             patch.object(PLAN, "current_available", return_value=[repo]):
+            answer = PLAN.resolve(payload(), binding(), {}, requested=["jq", "tree"])
+        self.assertEqual([r["name"] for r in answer], ["jq", "tree"])
+        self.assertEqual(conf.cacheonly, "all")
+        self.assertFalse(conf.plugins)
+        self.assertFalse(conf.assumeyes)
+        self.assertTrue(conf.assumeno)
+        base.lock_system_repo.assert_called_once_with(1, 2)
+        base.unlock_system_repo.assert_called_once()
+        goal.set_allow_erasing.assert_called_once_with(False)
+        self.assertEqual(goal.add_rpm_install.call_args_list, [unittest.mock.call("jq"), unittest.mock.call("tree")])
+        plan.download.assert_not_called()
+        plan.run.assert_not_called()
+        plan.test.assert_not_called()
+
+        base.reset_mock()
+        goal.reset_mock()
+        with patch.dict(sys.modules, modules), patch.object(PLAN, "restrict_repos", return_value=[]), \
+             patch.object(PLAN, "current_available", return_value=[repo]):
+            self.assertEqual(PLAN.resolve(payload(), binding(), {}, requested=[]), [])
+        base.lock_system_repo.assert_called_once_with(1, 2)
+        base.get_repo_sack.return_value.load_repos.assert_not_called()
+        goal.add_rpm_install.assert_not_called()
+        goal.resolve.assert_not_called()
+        base.unlock_system_repo.assert_called_once()
 
     def test_solver_same_base_witness_under_native_lock(self):
         class SwigPyObject:

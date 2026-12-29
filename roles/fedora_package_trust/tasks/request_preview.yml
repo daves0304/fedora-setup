@@ -1,0 +1,88 @@
+---
+- name: Require normal preview and closed broad package gate
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not ansible_check_mode
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+
+- name: Resolve verify and test the requested package intent without installing
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - --kill-after=10s
+      - 480s
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+      - --preview-request
+    stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture'], 'request': fedora_package_request} | to_json }}"
+  environment:
+    LC_ALL: C
+  register: fedora_request_preview_result
+  no_log: true
+  failed_when: false
+  changed_when: false
+
+- name: Require provider preview returned a report
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_preview_result.rc == 0
+      - fedora_request_preview_result.stdout | length > 0
+    fail_msg: "BLOCKED: package provider returned no preview report; gate remains closed."
+
+- name: Parse safe preview evidence
+  ansible.builtin.set_fact:
+    fedora_request_preview: "{{ fedora_request_preview_result.stdout | from_json }}"
+
+- name: Report accessible package request preview summary
+  ansible.builtin.debug:
+    msg:
+      request: "{{ fedora_request_preview.request | default({}) }}"
+      already_present: "{{ fedora_request_preview.already_present | default([]) }}"
+      missing: "{{ fedora_request_preview.missing | default([]) }}"
+      existing_package_provenance_assessed: "{{ fedora_request_preview.existing_package_provenance_assessed | default(false) }}"
+      planned_nevras: "{{ fedora_request_preview.plan | default([]) | map(attribute='nevra') | list }}"
+      plan_sha256: "{{ fedora_request_preview.plan_sha256 | default('not available') }}"
+      no_op: "{{ fedora_request_preview.no_op | default(false) }}"
+      artifact_count: "{{ fedora_request_preview.artifact_count | default(0) }}"
+      artifacts_verified: "{{ fedora_request_preview.artifacts_verified | default(false) }}"
+      native_transaction_test_called: "{{ fedora_request_preview.native_transaction_test_called | default(false) }}"
+      native_transaction_test_success: "{{ fedora_request_preview.native_transaction_test_success | default(false) }}"
+      native_apply_called: "{{ fedora_request_preview.native_apply_called | default(false) }}"
+      installed_state_unchanged: "{{ fedora_request_preview.installed_state_unchanged | default(false) }}"
+      verified: "{{ fedora_request_preview.verified | default(false) }}"
+      authorization: "{{ fedora_request_preview.authorization | default('closed') }}"
+      stage: "{{ fedora_request_preview.stage | default('unknown') }}"
+      error: "{{ fedora_request_preview.error | default('none') }}"
+
+- name: Report detailed safe preview evidence at increased verbosity
+  ansible.builtin.debug:
+    var: fedora_request_preview
+    verbosity: 1
+
+- name: Report detailed safe evidence for blocked preview
+  ansible.builtin.debug:
+    var: fedora_request_preview
+  when: fedora_request_preview.verified is not sameas true
+
+- name: Require verified preview or verified no-op without package authorization
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_preview.verified is sameas true
+      - fedora_request_preview.request_mode == 'preview'
+      - fedora_request_preview.native_apply_called is sameas false
+      - fedora_request_preview.installed_state_unchanged is sameas true
+      - fedora_request_preview.lock_acquired is sameas true
+      - fedora_request_preview.native_lock_acquired is sameas true
+      - fedora_request_preview.authorization == 'closed'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+      - (fedora_request_preview.no_op is sameas true and fedora_request_preview.plan | length == 0 and fedora_request_preview.native_transaction_test_called is sameas false) or (fedora_request_preview.no_op is sameas false and fedora_request_preview.artifacts_verified is sameas true and fedora_request_preview.local_test_verified is sameas true and fedora_request_preview.native_transaction_test_called is sameas true and fedora_request_preview.native_transaction_test_success is sameas true and fedora_request_preview.artifact_count == fedora_request_preview.plan | length)
+    fail_msg: "BLOCKED: requested package preview incomplete; no installation authorised."

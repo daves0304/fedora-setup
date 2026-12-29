@@ -1,0 +1,26 @@
+---
+- name: Validate caller intent with the shared request contract
+  become: false
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+      - --validate-request
+    stdin: "{{ fedora_package_request | default({}) | to_json }}"
+  register: fedora_request_validation
+  no_log: true
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Require supported literal package request
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_validation.rc == 0
+      - fedora_request_validation.stdout | length > 0
+      - (fedora_request_validation.stdout | from_json).valid is sameas true
+    fail_msg: "BLOCKED: required request schema 1, operation ensure_present, and unique literal RPM names (1 to 32); no URLs or files."

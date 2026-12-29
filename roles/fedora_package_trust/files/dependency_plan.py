@@ -31,6 +31,34 @@ def require(condition, message):
         raise PlanError(message)
 
 
+def validate_request(request):
+    """Versioned caller intent, no caller-selected repositories, paths or flags."""
+    require(type(request) is dict and set(request) == {"schema", "operation", "packages"} and
+            type(request["schema"]) is int and request["schema"] == 1 and
+            request["operation"] == "ensure_present", "Unsupported package request schema or operation")
+    names = request["packages"]
+    require(type(names) is list and 0 < len(names) <= 32 and
+            all(type(name) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", name)
+                and not name.lower().endswith(".rpm") and name != "gpg-pubkey" for name in names),
+            "Require bounded literal RPM package names only")
+    require(len(names) == len(set(names)), "Duplicate requested package name")
+    return sorted(names)
+
+
+def requested_state(names, packages, architecture):
+    """Identify exact installed names; reject unsupported foreign-only architectures."""
+    present, missing = [], []
+    for name in names:
+        matches = [p for p in packages if re.match(re.escape(name) + r"-[0-9]+:", p)]
+        if matches:
+            require(any(p.endswith("." + architecture) or p.endswith(".noarch") for p in matches),
+                    "Requested package present only in unsupported architecture")
+            present.append(name)
+        else:
+            missing.append(name)
+    return present, missing
+
+
 def inspect_native(args, fd):
     return subprocess.run(args, capture_output=True, text=True, timeout=30,
                           env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"},
@@ -144,7 +172,8 @@ def verify_module_witness(base, base_api, report):
     require(empty is True, "Same-Base module witness not empty")
 
 
-def records(transaction, expected_action, no_problem, bindings, report=None, module_witness=None):
+def records(transaction, expected_action, no_problem, bindings, report=None, module_witness=None,
+            requested=(SPECIMEN,), architecture=None):
     require(transaction.get_problems() == no_problem, "Dependency resolution reported problems")
     counts = {}
     binding_types = {}
@@ -178,6 +207,10 @@ def records(transaction, expected_action, no_problem, bindings, report=None, mod
                 and re.fullmatch(r"[A-Za-z0-9_.+~^:-]+", nevra)
                 and re.match(r"[0-9]+:", nevra[len(name) + 1:]),
                 "Unrecognised full package identity")
+        require(name != "gpg-pubkey", "Package request cannot change the signing-key inventory")
+        require(architecture is None or name not in requested or
+                nevra.endswith("." + architecture) or nevra.endswith(".noarch"),
+                "Requested package has unsupported architecture")
         require(repo in bindings and pkg.is_pkg_gpgcheck_enabled() and not pkg.is_installed(),
                 "Package outside verified repository/signature boundary")
         require(nevra not in seen, "Duplicate package identity")
@@ -196,8 +229,8 @@ def records(transaction, expected_action, no_problem, bindings, report=None, mod
                        "download_size": size, "publisher_key_sha256": bindings[repo]["key_sha256"],
                        "publisher_fingerprints": bindings[repo]["fingerprints"]})
     require(len(result) == transaction.get_transaction_packages_count() and
-            0 < len(result) <= 100 and names.count(SPECIMEN) == 1,
-            "Missing specimen or unexpected plan size")
+            0 < len(result) <= 100 and all(names.count(name) == 1 for name in requested),
+            "Missing exact requested package or unexpected plan size")
     if counts["modules"] is None:
         # Keep the actual count unknown in the report. Do not infer zero from
         # the Python proxy or serialization; record independent native evidence.
@@ -686,7 +719,8 @@ def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, 
         conf.tsflags = ["test"]
 
 
-def qualify_local_transaction(payload, root, staged, before, fd, result, *, negative_case=None, apply=False):
+def qualify_local_transaction(payload, root, staged, before, fd, result, *, negative_case=None, apply=False,
+                              requested=(SPECIMEN,)):
     """Fresh local-only Base and write lock; only pinned explicit P6 may apply."""
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
@@ -694,7 +728,9 @@ def qualify_local_transaction(payload, root, staged, before, fd, result, *, nega
     import libdnf5.utils as utils_api
 
     require(negative_case is None or negative_case in NEGATIVE_CASES, "Unknown negative case")
-    require(not apply or negative_case is None, "Negative specimens cannot enter apply path")
+    require(not apply or (negative_case is None and tuple(requested) == (SPECIMEN,)),
+            "Only pinned positive specimen may enter apply path")
+    require(negative_case is None or tuple(requested) == (SPECIMEN,), "Negative control requires specimen")
     require(result.get("module_witness_build_reviewed") is True and
             (result.get("artifacts_verified") is True if negative_case is None else
              result.get("original_artifacts_verified") is True) and staged,
@@ -749,9 +785,9 @@ def qualify_local_transaction(payload, root, staged, before, fd, result, *, nega
         goal = base_api.Goal(base)
         goal.set_allow_erasing(False)
         require(not goal.get_allow_erasing(), "Local solver allows erasing")
-        # Only hello is requested. The same verified info dependency must
-        # be chosen from the command-line repo with the original reason.
-        goal.add_rpm_install(SPECIMEN)
+        # Request only original missing roots, never promote dependencies.
+        for name in requested:
+            goal.add_rpm_install(name)
         local = goal.resolve()
         result["stage"] = "validate exact local transaction"
         validate_local_test_plan(local, base, base_api, repo_api, transaction_api, staged, result)
@@ -857,7 +893,8 @@ def qualify_negative_transactions(payload, root, staged, before, fd, result):
     result["negative_controls_verified"] = True
 
 
-def resolve(payload, bindings, result, *, module_witness_build=False, artifact_context=None):
+def resolve(payload, bindings, result, *, module_witness_build=False, artifact_context=None,
+            requested=(SPECIMEN,)):
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
     import libdnf5.transaction as transaction_api
@@ -889,6 +926,11 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
             "Native system repository lock unavailable")
     try:
         result["native_lock_acquired"] = True
+        if not requested:
+            # Ensure-present no-op: no repository metadata load, solver job,
+            # acquisition or transaction call. Still validate config and lock.
+            result["repositories"] = sorted(bindings)
+            return []
         result["stage"] = "load cached metadata"
         sack.load_repos()
         require({r.get_id() for r in current_available(base, repo_api) if r.is_enabled()}
@@ -897,7 +939,8 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
         goal = base_api.Goal(base)
         goal.set_allow_erasing(False)
         require(not goal.get_allow_erasing(), "Solver allows erasing")
-        goal.add_rpm_install(SPECIMEN)
+        for name in requested:
+            goal.add_rpm_install(name)
         transaction = goal.resolve()
         result["stage"] = "validate package identities"
         def witness():
@@ -906,7 +949,8 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
 
         plan = records(transaction, transaction_api.TransactionItemAction_INSTALL,
                        base_api.GoalProblem_NO_PROBLEM, bindings, result,
-                       module_witness=witness if module_witness_build else None)
+                       module_witness=witness if module_witness_build else None, requested=requested,
+                       architecture=payload["architecture"])
         result["repositories"] = sorted(bindings)
         if artifact_context is not None:
             root, fd, staged = artifact_context
@@ -922,13 +966,21 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
         base.unlock_system_repo()
 
 
-def probe(payload, *, acquire=False, test=False, negative=False, apply=False):
+def probe(payload, *, acquire=False, test=False, negative=False, apply=False, preview=False):
     result = {"verified": False, "authorization": "closed", "stage": "initialisation",
               "specimen": SPECIMEN, "metadata_only": not acquire, "lock_acquired": False,
               "native_lock_acquired": False, "installed_state_unchanged": False}
     fd = None
     before = None
     try:
+        require(not preview or (acquire and test and not apply and not negative),
+                "General request accepts verified preview only")
+        if preview:
+            requested = validate_request(payload.get("request"))
+            result.pop("specimen")
+            result.update(request={"schema": 1, "operation": "ensure_present", "packages": requested},
+                          request_mode="preview", native_transaction_test_called=False,
+                          native_apply_called=False, no_op=False)
         require(not apply or (test and acquire and not negative and
                 payload.get("approved_plan_sha256") == P6_PLAN_SHA256),
                 "Explicit pinned specimen apply approval required")
@@ -947,8 +999,13 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False):
         result["lock_acquired"] = True
         result["stage"] = "live installed state and publisher snapshots"
         before = snapshot(fd)
-        require(not any(re.fullmatch(r"hello-[0-9]+:.*", p) for p in before[0]),
-                "Qualification specimen already installed")
+        if preview:
+            present, missing = requested_state(requested, before[0], payload["architecture"])
+            result.update(already_present=present, missing=missing, no_op=not missing,
+                          existing_package_provenance_assessed=False)
+        else:
+            require(not any(re.fullmatch(r"hello-[0-9]+:.*", p) for p in before[0]),
+                    "Qualification specimen already installed")
         require(set(before[2]) <= set(payload["allowed_fingerprints"]) and
                 set(before[2]) & set(payload["release_fingerprints"]),
                 "Installed RPM keys not approved")
@@ -959,17 +1016,27 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False):
             result["module_witness_build_reviewed"] = witness_build
             options = {"module_witness_build": witness_build}
             staged = [] if test else None
-            if acquire:
+            if preview:
+                options["requested"] = missing
+            no_op = preview and not missing
+            if acquire and not no_op:
                 options["artifact_context"] = (Path(directory), fd, staged)
             plan = resolve(payload, bindings, result, **options)
-            require(not acquire or result.get("artifacts_verified") is True,
+            require(not acquire or no_op or result.get("artifacts_verified") is True,
                     "Artifact verification not complete")
+            if no_op:
+                require(plan == [], "No-op unexpectedly produced a package plan")
+                result.update(metadata_only=True, artifact_count=0, artifacts=[], artifacts_verified=False,
+                              local_test_verified=False)
             result["plan"] = plan
             result["plan_sha256"] = plan_digest(plan)
             if apply:
                 require_pinned_apply_plan(payload, plan, before)
-            if test:
-                qualify_local_transaction(payload, Path(directory), staged, before, fd, result, apply=apply)
+            if test and not no_op:
+                test_options = {"apply": apply}
+                if preview:
+                    test_options["requested"] = missing
+                qualify_local_transaction(payload, Path(directory), staged, before, fd, result, **test_options)
                 require(result.get("local_test_verified") is True, "Local transaction test incomplete")
                 if negative:
                     qualify_negative_transactions(payload, Path(directory), staged, before, fd, result)
@@ -1000,10 +1067,21 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"], ["--apply-specimen"]):
-        sys.exit("Unsupported qualification mode")
-    print(json.dumps(probe(json.load(sys.stdin),
-                           acquire=sys.argv[1:] in (["--qualify-artifacts"], ["--qualify-install-test"], ["--qualify-negative-test"], ["--apply-specimen"]),
-                           test=sys.argv[1:] in (["--qualify-install-test"], ["--qualify-negative-test"], ["--apply-specimen"]),
-                           negative=sys.argv[1:] == ["--qualify-negative-test"],
-                           apply=sys.argv[1:] == ["--apply-specimen"])))
+    args = sys.argv[1:]
+    if args == ["--validate-request"]:
+        try:
+            print(json.dumps({"valid": True, "packages": validate_request(json.load(sys.stdin))}))
+        except (PlanError, ValueError):
+            print(json.dumps({"valid": False, "error": "Invalid package intent; literal names and schema 1 required"}))
+    else:
+        if args not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"],
+                        ["--qualify-negative-test"], ["--apply-specimen"], ["--preview-request"]):
+            sys.exit("Unsupported qualification mode")
+        print(json.dumps(probe(json.load(sys.stdin),
+                               acquire=args in (["--qualify-artifacts"], ["--qualify-install-test"],
+                                                ["--qualify-negative-test"], ["--apply-specimen"], ["--preview-request"]),
+                               test=args in (["--qualify-install-test"], ["--qualify-negative-test"],
+                                             ["--apply-specimen"], ["--preview-request"]),
+                               negative=args == ["--qualify-negative-test"],
+                               apply=args == ["--apply-specimen"],
+                               preview=args == ["--preview-request"])))
