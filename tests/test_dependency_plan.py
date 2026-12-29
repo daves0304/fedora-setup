@@ -112,7 +112,8 @@ class PlanTests(unittest.TestCase):
                 info = list(real_fstat(fd))
                 info[4] = 0
                 return os.stat_result(info)
-            for names, missing in ((["hello", "info"], []), (["hello", "tree", "jq"], ["jq", "tree"])):
+            for names, missing, apply_mode in ((["hello", "info"], [], False), (["hello", "info"], [], True),
+                                               (["hello", "tree", "jq"], ["jq", "tree"], False)):
                 def solve(p, b, report, **kwargs):
                     self.assertEqual(kwargs["requested"], missing)
                     with open(lock, "r+") as h:
@@ -125,7 +126,7 @@ class PlanTests(unittest.TestCase):
                     return PLAN.records(transaction([item(name=n) for n in missing]), 1, 0,
                                         binding(), requested=missing)
                 def test(p, root, staged, b, fd, report, **opts):
-                    self.assertEqual(opts, {"apply": False, "requested": missing})
+                    self.assertEqual(opts, {"apply": False, "requested": missing, "request_mode": "preview"})
                     report.update(local_test_verified=True, native_transaction_test_called=True)
                 request = {"schema": 1, "operation": "ensure_present", "packages": names}
                 with patch.object(PLAN, "LOCK", lock), patch.object(PLAN.os, "geteuid", return_value=0), \
@@ -133,7 +134,8 @@ class PlanTests(unittest.TestCase):
                      patch.object(PLAN, "snapshot", return_value=before), \
                      patch.object(PLAN, "resolve", side_effect=solve), \
                      patch.object(PLAN, "qualify_local_transaction", side_effect=test) as local:
-                    report = PLAN.probe(dict(payload(), request=request), acquire=True, test=True, preview=True)
+                    report = PLAN.probe(dict(payload(), request=request), acquire=True, test=True,
+                                        preview=not apply_mode, request_apply=apply_mode)
                     self.assertTrue(report["verified"], report)
                     self.assertEqual(report["missing"], missing)
                     self.assertIs(report["no_op"], not missing)
@@ -145,6 +147,77 @@ class PlanTests(unittest.TestCase):
                         self.assertFalse(report["artifacts_verified"])
                         self.assertFalse(report["native_transaction_test_called"])
                         self.assertEqual(report["plan"], [])
+                        self.assertFalse(report["approval_required"])
+
+    def test_request_approval_binds_normalized_intent_bytes_reasons_and_state(self):
+        from copy import deepcopy
+        before = (["hello-0:1-1.fc45.x86_64"], ["key"], [FP])
+        request = {"schema": 1, "operation": "ensure_present", "packages": ["tree", "hello"]}
+        data = dict(payload(), request=request)
+        records = PLAN.records(transaction([item(name="tree")]), 1, 0, binding(), requested=["tree"])
+        staged = [(records[0], Path("/private/tree.rpm"), 7)]
+        local_plan = [{"nevra": records[0]["nevra"], "sha256": DIGEST, "reason": 7,
+                       "reason_matches": True, "exact_local_file": True, "action": "install"}]
+        result = {"request": dict(request, packages=["hello", "tree"]), "already_present": ["hello"],
+                  "missing": ["tree"], "plan": records, "local_test_plan": local_plan,
+                  "local_test_verified": True, "artifacts_verified": True}
+        digest = PLAN.request_approval_digest(data, staged, before, result)
+        PLAN.require_request_approval(dict(data, approved_request_sha256=digest), staged, before, result)
+        for field, changed in (("sha256", "c" * 64), ("reason", 8)):
+            altered = deepcopy(result)
+            altered["local_test_plan"][0][field] = changed
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.require_request_approval(dict(data, approved_request_sha256=digest),
+                                              staged, before, altered)
+        for changed in ((before[0] + ["extra-0:1-1.fc45.noarch"], before[1], before[2]),
+                        (before[0], ["different key listing"], before[2])):
+            with self.assertRaises(PLAN.PlanError):
+                PLAN.require_request_approval(dict(data, approved_request_sha256=digest),
+                                              staged, changed, result)
+        with self.assertRaises(PLAN.PlanError):
+            PLAN.require_request_approval(data, staged, before, result)
+
+    def test_general_apply_rejects_preview_wrong_digest_and_failed_poststate(self):
+        before = ([], ["key"], [FP])
+        request = {"schema": 1, "operation": "ensure_present", "packages": ["tree"]}
+        data = dict(payload(), request=request)
+        records = PLAN.records(transaction([item(name="tree")]), 1, 0, binding(), requested=["tree"])
+        staged = [(records[0], Path("/private/tree.rpm"), 7)]
+        expected = PLAN.expected_apply_snapshot(before, staged)
+        local_plan = [{"nevra": records[0]["nevra"], "sha256": DIGEST, "reason": 7,
+                       "reason_matches": True, "exact_local_file": True, "action": "install"}]
+        for case in ("valid", "preview", "wrong_digest", "poststate"):
+            with self.subTest(case=case):
+                result = {"request": request, "request_mode": "preview" if case == "preview" else "apply",
+                          "already_present": [], "missing": ["tree"], "plan": records,
+                          "local_test_plan": local_plan, "local_test_verified": True,
+                          "native_transaction_test_success": True, "artifacts_verified": True,
+                          "module_witness_build_reviewed": True}
+                approval = PLAN.request_approval_digest(data, staged, before, result)
+                input_data = dict(data, approved_request_sha256="0" * 64 if case == "wrong_digest" else approval)
+                conf = SimpleNamespace(tsflags=["test"], pkg_gpgcheck=True, localpkg_gpgcheck=True,
+                                       installroot="/")
+                local = Mock()
+                local.run.return_value = 0
+                local.get_transaction_problems.return_value = []
+                local.get_gpg_signature_problems.return_value = []
+                after = before if case == "poststate" else expected
+                with patch.object(PLAN, "snapshot", side_effect=[before, after]), \
+                     patch.object(PLAN, "validate_local_test_plan"), \
+                     patch.object(PLAN, "current_available", return_value=[]), \
+                     patch.object(PLAN, "require_live_artifacts"):
+                    args = (input_data, Mock(), local, conf, {}, SimpleNamespace(
+                            Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0)),
+                            Mock(), Mock(), staged, before, 3, result)
+                    if case == "valid":
+                        PLAN.apply_tested_transaction(*args, scope="request")
+                        self.assertTrue(result["request_apply_verified"])
+                    else:
+                        with self.assertRaises(PLAN.PlanError):
+                            PLAN.apply_tested_transaction(*args, scope="request")
+                        self.assertNotIn("request_apply_verified", result)
+                    self.assertEqual(local.run.call_count, int(case in ("valid", "poststate")))
+                    self.assertEqual(conf.tsflags, ["test"])
 
     def test_only_verified_fedora_snapshots_bound(self):
         with tempfile.TemporaryDirectory() as directory:

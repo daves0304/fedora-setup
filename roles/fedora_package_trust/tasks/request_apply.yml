@@ -1,0 +1,84 @@
+---
+- name: Require normal explicit request apply and closed broad package gate
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not ansible_check_mode
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+
+- name: Reverify request and apply only if exact approval matches
+  become: true
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/dependency_plan.py') }}"
+      - --apply-request
+    stdin: "{{ {'snapshots': trust_verified_key_snapshots, 'sources': trust_key_sources, 'allowed_fingerprints': trust_allowed_keys, 'release_fingerprints': fedora_approved_signing_fingerprints[ansible_facts['distribution_major_version']], 'release': ansible_facts['distribution_major_version'], 'architecture': ansible_facts['architecture'], 'request': fedora_package_request, 'approved_request_sha256': fedora_approved_request_sha256 | default('')} | to_json }}"
+  environment:
+    LC_ALL: C
+  register: fedora_request_apply_result
+  no_log: true
+  failed_when: false
+  changed_when: fedora_request_apply_result.rc != 0 or (fedora_request_apply_result.stdout | from_json).native_apply_called | default(false)
+
+- name: Require provider apply returned a report
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_apply_result.rc == 0
+      - fedora_request_apply_result.stdout | length > 0
+    fail_msg: "BLOCKED: no apply report; installed state unknown, investigate before any retry."
+
+- name: Parse safe apply evidence
+  ansible.builtin.set_fact:
+    fedora_request_apply: "{{ fedora_request_apply_result.stdout | from_json }}"
+
+- name: Report accessible request apply summary
+  ansible.builtin.debug:
+    msg:
+      request: "{{ fedora_request_apply.request | default({}) }}"
+      already_present: "{{ fedora_request_apply.already_present | default([]) }}"
+      missing_before: "{{ fedora_request_apply.missing | default([]) }}"
+      no_op: "{{ fedora_request_apply.no_op | default(false) }}"
+      approval_required: "{{ fedora_request_apply.approval_required | default(false) }}"
+      approval_sha256: "{{ fedora_request_apply.approval_sha256 | default('not available') }}"
+      planned_nevras: "{{ fedora_request_apply.plan | default([]) | map(attribute='nevra') | list }}"
+      installed_request_nevras: "{{ fedora_request_apply.installed_request_nevras | default([]) }}"
+      native_apply_called: "{{ fedora_request_apply.native_apply_called | default(false) }}"
+      native_apply_success: "{{ fedora_request_apply.native_apply_success | default(false) }}"
+      native_apply_result: "{{ fedora_request_apply.native_apply_result | default('not called') }}"
+      installed_state_matches_plan: "{{ fedora_request_apply.installed_state_matches_plan | default(false) }}"
+      installed_keys_unchanged: "{{ fedora_request_apply.installed_keys_unchanged | default(false) }}"
+      installed_state_unchanged: "{{ fedora_request_apply.installed_state_unchanged | default(false) }}"
+      verified: "{{ fedora_request_apply.verified | default(false) }}"
+      authorization: "{{ fedora_request_apply.authorization | default('closed') }}"
+      stage: "{{ fedora_request_apply.stage | default('unknown') }}"
+      error: "{{ fedora_request_apply.error | default('none') }}"
+
+- name: Report detailed safe apply evidence at increased verbosity
+  ansible.builtin.debug:
+    var: fedora_request_apply
+    verbosity: 1
+
+- name: Report detailed safe evidence for blocked apply
+  ansible.builtin.debug:
+    var: fedora_request_apply
+  when: fedora_request_apply.verified is not sameas true
+
+- name: Require exact approved result or unchanged no-op without broad authorization
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - fedora_request_apply.verified is sameas true
+      - fedora_request_apply.request_mode == 'apply'
+      - fedora_request_apply.lock_acquired is sameas true
+      - fedora_request_apply.native_lock_acquired is sameas true
+      - fedora_request_apply.authorization == 'closed'
+      - fedora_package_operations_authorised is sameas false
+      - fedora_authorised_repositories | length == 0
+      - (fedora_request_apply.no_op is sameas true and fedora_request_apply.native_apply_called is sameas false and fedora_request_apply.installed_state_unchanged is sameas true and fedora_request_apply.approval_required is sameas false) or (fedora_request_apply.no_op is sameas false and fedora_request_apply.request_apply_verified is sameas true and fedora_request_apply.native_apply_called is sameas true and fedora_request_apply.native_apply_success is sameas true and fedora_request_apply.installed_state_matches_plan is sameas true and fedora_request_apply.installed_keys_unchanged is sameas true)
+    fail_msg: "BLOCKED: request apply not verified. If native apply was called, inspect actual state before any retry; otherwise obtain a fresh preview and review the exact approval."

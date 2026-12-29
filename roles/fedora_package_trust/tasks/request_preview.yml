@@ -49,6 +49,8 @@
       existing_package_provenance_assessed: "{{ fedora_request_preview.existing_package_provenance_assessed | default(false) }}"
       planned_nevras: "{{ fedora_request_preview.plan | default([]) | map(attribute='nevra') | list }}"
       plan_sha256: "{{ fedora_request_preview.plan_sha256 | default('not available') }}"
+      approval_required: "{{ fedora_request_preview.approval_required | default(false) }}"
+      approval_sha256: "{{ fedora_request_preview.approval_sha256 | default('not available') }}"
       no_op: "{{ fedora_request_preview.no_op | default(false) }}"
       artifact_count: "{{ fedora_request_preview.artifact_count | default(0) }}"
       artifacts_verified: "{{ fedora_request_preview.artifacts_verified | default(false) }}"
@@ -78,6 +80,7 @@
       - fedora_request_preview.verified is sameas true
       - fedora_request_preview.request_mode == 'preview'
       - fedora_request_preview.native_apply_called is sameas false
+      - (fedora_request_preview.no_op is sameas true and fedora_request_preview.approval_required is sameas false) or (fedora_request_preview.no_op is sameas false and fedora_request_preview.approval_required is sameas true and fedora_request_preview.approval_sha256 is match('^[0-9a-f]{64}$'))
       - fedora_request_preview.installed_state_unchanged is sameas true
       - fedora_request_preview.lock_acquired is sameas true
       - fedora_request_preview.native_lock_acquired is sameas true

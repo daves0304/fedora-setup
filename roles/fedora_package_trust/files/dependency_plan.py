@@ -591,7 +591,8 @@ def validate_local_test_plan(transaction, base, base_api, repo_api, transaction_
                 item.get_action() == transaction_api.TransactionItemAction_INSTALL,
                 "Unexpected local transaction package or action")
         record, path, reason = expected[ident]
-        require(item.get_reason() == reason, "Local transaction install reason differs")
+        require(item.get_reason() == reason and isinstance(reason, int) and type(reason) is not bool,
+                "Local transaction install reason differs or is not inspectable")
         repo = pkg.get_repo()
         conf = repo.get_config()
         require(repo.get_type() == repo_api.Repo.Type_COMMANDLINE and
@@ -604,7 +605,7 @@ def validate_local_test_plan(transaction, base, base_api, repo_api, transaction_
                 checksum.get_checksum().lower() == artifact_digests(path, record),
                 "Local solver checksum differs from staged artifact")
         entries.append({"nevra": ident, "action": "install", "reason_matches": True,
-                        "exact_local_file": True, "sha256": checksum.get_checksum().lower()})
+                        "reason": int(reason), "exact_local_file": True, "sha256": checksum.get_checksum().lower()})
         seen.add(ident)
     require(seen == set(expected) and len(entries) == transaction.get_transaction_packages_count()
             and transaction.empty() is False, "Local transaction coverage differs")
@@ -658,6 +659,37 @@ def require_pinned_apply_plan(payload, plan, before):
             "Specimen apply is not the explicitly approved absent two-package plan")
 
 
+def request_approval_digest(payload, staged, before, result):
+    """Bind explicit approval to normalized intent, exact verified bytes/reasons and pre-state."""
+    names = validate_request(payload.get("request"))
+    present, missing = requested_state(names, before[0], payload["architecture"])
+    require(missing and result.get("request") == {
+                "schema": 1, "operation": "ensure_present", "packages": names} and
+            result.get("already_present") == present and result.get("missing") == missing and
+            result.get("local_test_verified") is True and result.get("artifacts_verified") is True,
+            "Request approval requires exact nonempty verified preview")
+    plan = sorted((r for r, _, _ in staged), key=lambda r: r["nevra"])
+    local_plan = result["local_test_plan"]
+    require(result.get("plan") == plan and len(plan) == len(local_plan) > 0 and
+            sorted(r["nevra"] for r in plan) == sorted(r["nevra"] for r in local_plan) and
+            all(r["reason_matches"] is True and r["exact_local_file"] is True and
+                type(r["reason"]) is int and re.fullmatch(r"[0-9a-f]{64}", r["sha256"])
+                for r in local_plan), "Request approval exact artifact or reason coverage differs")
+    return plan_digest({"approval_schema": 1, "request": result["request"],
+                        "release": payload["release"], "architecture": payload["architecture"],
+                        "already_present": present, "missing": missing,
+                        "installed_state_sha256": plan_digest(before),
+                        "plan": plan, "local_test_plan": local_plan})
+
+
+def require_request_approval(payload, staged, before, result):
+    digest = request_approval_digest(payload, staged, before, result)
+    result["approval_sha256"] = digest
+    result["approval_required"] = True
+    require(payload.get("approved_request_sha256") == digest,
+            "Explicit approval does not match fresh verified request; preview again")
+
+
 def expected_apply_snapshot(before, staged):
     return (sorted(before[0] + [record["nevra"] for record, _, _ in staged]),
             before[1], before[2])
@@ -665,9 +697,22 @@ def expected_apply_snapshot(before, staged):
 
 def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, repo_api,
                                 transaction_api, staged, before, fd, result):
-    """Consume the narrow one-shot authorization while still under both locks."""
+    """Consume the narrow pinned specimen permission while still under both locks."""
     plan = sorted((r for r, _, _ in staged), key=lambda r: r["nevra"])
     require_pinned_apply_plan(payload, plan, before)
+    apply_tested_transaction(payload, base, local, conf, settings, base_api, repo_api,
+                             transaction_api, staged, before, fd, result, scope="specimen")
+
+
+def apply_tested_transaction(payload, base, local, conf, settings, base_api, repo_api,
+                             transaction_api, staged, before, fd, result, *, scope):
+    """Shared exact-tested native run; callers must satisfy their own explicit scope."""
+    require(scope in ("specimen", "request"), "Unknown apply scope")
+    if scope == "request":
+        require(result.get("request_mode") == "apply", "Request preview may not apply")
+        require_request_approval(payload, staged, before, result)
+    else:
+        require_pinned_apply_plan(payload, sorted((r for r, _, _ in staged), key=lambda r: r["nevra"]), before)
     require(result.get("local_test_verified") is True and
             result.get("native_transaction_test_success") is True and
             result.get("artifacts_verified") is True and
@@ -678,6 +723,8 @@ def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, 
     previous = result["local_test_plan"]
     validate_local_test_plan(local, base, base_api, repo_api, transaction_api, staged, result)
     require(result["local_test_plan"] == previous, "Exact tested transaction plan changed")
+    if scope == "request":
+        require_request_approval(payload, staged, before, result)
     require_live_artifacts(staged, fd)
     require(list(conf.tsflags) == ["test"] and
             all(getattr(conf, name) == value for name, value in settings.items()) and
@@ -693,7 +740,7 @@ def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, 
                 not current_available(base, repo_api), "Effective specimen apply policy differs")
         result["apply_flags"] = list(conf.tsflags)
         result["apply_available_repositories"] = []
-        result["stage"] = "execute exact authorised specimen transaction"
+        result["stage"] = "execute exact authorised " + scope + " transaction"
         result["native_apply_called"] = True
         outcome = local.run()
         result["native_apply_result"] = outcome if type(outcome) is int else None
@@ -706,7 +753,7 @@ def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, 
         result["installed_state_unchanged"] = after == before
         result["installed_state_matches_plan"] = after == expected
         result["installed_keys_unchanged"] = after[1:] == before[1:]
-        result["installed_specimen_nevras"] = sorted(r["nevra"] for r, _, _ in staged
+        result["installed_" + scope + "_nevras"] = sorted(r["nevra"] for r, _, _ in staged
                                                     if r["nevra"] in after[0])
         require(result["native_apply_success"] is True and
                 result["native_apply_transaction_problem_count"] == 0 and
@@ -714,14 +761,14 @@ def apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, 
                 result["installed_state_matches_plan"] is True,
                 "Actual transaction outcome differs; inspect state before any retry")
         require_live_artifacts(staged, fd)
-        result["specimen_apply_verified"] = True
+        result[scope + "_apply_verified"] = True
     finally:
         conf.tsflags = ["test"]
 
 
 def qualify_local_transaction(payload, root, staged, before, fd, result, *, negative_case=None, apply=False,
-                              requested=(SPECIMEN,)):
-    """Fresh local-only Base and write lock; only pinned explicit P6 may apply."""
+                              requested=(SPECIMEN,), request_mode=None):
+    """Fresh local-only Base and write lock; explicit separate apply scopes only."""
     import libdnf5.base as base_api
     import libdnf5.repo as repo_api
     import libdnf5.transaction as transaction_api
@@ -731,6 +778,9 @@ def qualify_local_transaction(payload, root, staged, before, fd, result, *, nega
     require(not apply or (negative_case is None and tuple(requested) == (SPECIMEN,)),
             "Only pinned positive specimen may enter apply path")
     require(negative_case is None or tuple(requested) == (SPECIMEN,), "Negative control requires specimen")
+    require(request_mode in (None, "preview", "apply") and
+            (request_mode is None or (negative_case is None and not apply)),
+            "Generic request cannot combine with specimen qualification")
     require(result.get("module_witness_build_reviewed") is True and
             (result.get("artifacts_verified") is True if negative_case is None else
              result.get("original_artifacts_verified") is True) and staged,
@@ -831,6 +881,12 @@ def qualify_local_transaction(payload, root, staged, before, fd, result, *, nega
         if apply:
             apply_exact_tested_specimen(payload, base, local, conf, settings, base_api, repo_api,
                                         transaction_api, staged, before, fd, result)
+        if request_mode is not None:
+            result["approval_sha256"] = request_approval_digest(payload, staged, before, result)
+            result["approval_required"] = True
+            if request_mode == "apply":
+                apply_tested_transaction(payload, base, local, conf, settings, base_api, repo_api,
+                                         transaction_api, staged, before, fd, result, scope="request")
     finally:
         base.unlock_system_repo()
 
@@ -966,20 +1022,23 @@ def resolve(payload, bindings, result, *, module_witness_build=False, artifact_c
         base.unlock_system_repo()
 
 
-def probe(payload, *, acquire=False, test=False, negative=False, apply=False, preview=False):
+def probe(payload, *, acquire=False, test=False, negative=False, apply=False, preview=False,
+          request_apply=False):
     result = {"verified": False, "authorization": "closed", "stage": "initialisation",
               "specimen": SPECIMEN, "metadata_only": not acquire, "lock_acquired": False,
               "native_lock_acquired": False, "installed_state_unchanged": False}
     fd = None
     before = None
     try:
-        require(not preview or (acquire and test and not apply and not negative),
-                "General request accepts verified preview only")
-        if preview:
+        general = preview or request_apply
+        require(not general or (acquire and test and not apply and not negative and
+                                not (preview and request_apply)),
+                "General request requires separate preview or approved apply")
+        if general:
             requested = validate_request(payload.get("request"))
             result.pop("specimen")
             result.update(request={"schema": 1, "operation": "ensure_present", "packages": requested},
-                          request_mode="preview", native_transaction_test_called=False,
+                          request_mode="apply" if request_apply else "preview", native_transaction_test_called=False,
                           native_apply_called=False, no_op=False)
         require(not apply or (test and acquire and not negative and
                 payload.get("approved_plan_sha256") == P6_PLAN_SHA256),
@@ -999,7 +1058,7 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False, pr
         result["lock_acquired"] = True
         result["stage"] = "live installed state and publisher snapshots"
         before = snapshot(fd)
-        if preview:
+        if general:
             present, missing = requested_state(requested, before[0], payload["architecture"])
             result.update(already_present=present, missing=missing, no_op=not missing,
                           existing_package_provenance_assessed=False)
@@ -1016,9 +1075,9 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False, pr
             result["module_witness_build_reviewed"] = witness_build
             options = {"module_witness_build": witness_build}
             staged = [] if test else None
-            if preview:
+            if general:
                 options["requested"] = missing
-            no_op = preview and not missing
+            no_op = general and not missing
             if acquire and not no_op:
                 options["artifact_context"] = (Path(directory), fd, staged)
             plan = resolve(payload, bindings, result, **options)
@@ -1027,24 +1086,25 @@ def probe(payload, *, acquire=False, test=False, negative=False, apply=False, pr
             if no_op:
                 require(plan == [], "No-op unexpectedly produced a package plan")
                 result.update(metadata_only=True, artifact_count=0, artifacts=[], artifacts_verified=False,
-                              local_test_verified=False)
+                              local_test_verified=False, approval_required=False, approval_sha256=None)
             result["plan"] = plan
             result["plan_sha256"] = plan_digest(plan)
             if apply:
                 require_pinned_apply_plan(payload, plan, before)
             if test and not no_op:
                 test_options = {"apply": apply}
-                if preview:
-                    test_options["requested"] = missing
+                if general:
+                    test_options.update(requested=missing, request_mode=result["request_mode"])
                 qualify_local_transaction(payload, Path(directory), staged, before, fd, result, **test_options)
                 require(result.get("local_test_verified") is True, "Local transaction test incomplete")
                 if negative:
                     qualify_negative_transactions(payload, Path(directory), staged, before, fd, result)
         result["stage"] = "compare live state"
-        if apply:
-            require(result.get("specimen_apply_verified") is True and
+        if apply or (request_apply and not no_op):
+            scope = "specimen" if apply else "request"
+            require(result.get(scope + "_apply_verified") is True and
                     snapshot(fd) == expected_apply_snapshot(before, staged),
-                    "Specimen post-apply state differs; inspect before retry")
+                    "Post-apply state differs; inspect before retry")
         else:
             require(snapshot(fd) == before, "Installed package or key listing changed")
             result["installed_state_unchanged"] = True
@@ -1075,13 +1135,14 @@ if __name__ == "__main__":
             print(json.dumps({"valid": False, "error": "Invalid package intent; literal names and schema 1 required"}))
     else:
         if args not in ([], ["--plan-only"], ["--qualify-artifacts"], ["--qualify-install-test"],
-                        ["--qualify-negative-test"], ["--apply-specimen"], ["--preview-request"]):
+                        ["--qualify-negative-test"], ["--apply-specimen"], ["--preview-request"], ["--apply-request"]):
             sys.exit("Unsupported qualification mode")
         print(json.dumps(probe(json.load(sys.stdin),
                                acquire=args in (["--qualify-artifacts"], ["--qualify-install-test"],
-                                                ["--qualify-negative-test"], ["--apply-specimen"], ["--preview-request"]),
+                                                ["--qualify-negative-test"], ["--apply-specimen"], ["--preview-request"], ["--apply-request"]),
                                test=args in (["--qualify-install-test"], ["--qualify-negative-test"],
-                                             ["--apply-specimen"], ["--preview-request"]),
+                                             ["--apply-specimen"], ["--preview-request"], ["--apply-request"]),
                                negative=args == ["--qualify-negative-test"],
                                apply=args == ["--apply-specimen"],
-                               preview=args == ["--preview-request"])))
+                               preview=args == ["--preview-request"],
+                               request_apply=args == ["--apply-request"])))
