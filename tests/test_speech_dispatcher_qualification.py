@@ -2,6 +2,7 @@ import importlib.util
 import io
 from pathlib import Path
 import unittest
+import tempfile
 
 SPEC = importlib.util.spec_from_file_location(
     "qualify_speech_dispatcher",
@@ -31,3 +32,16 @@ class DispatcherQualificationTests(unittest.TestCase):
     def test_bounded_response(self):
         with self.assertRaises(ValueError):
             PROBE.read_modules(io.BytesIO(b"250-x\r\n" * 33))
+
+    def test_private_diagnostics_are_bounded(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "logs").mkdir()
+            (root / "launcher.log").write_bytes(b"x" * 4000 + b"end")
+            (root / "logs" / "qualification-dummy.log").symlink_to(root / "launcher.log")
+            (root / "logs" / "dummy.log").write_text("startup refused")
+            result = PROBE.collect_diagnostics(root)
+            self.assertEqual(len(result["launcher.log"]), PROBE.LOG_TAIL_BYTES)
+            self.assertTrue(result["launcher.log"].endswith("end"))
+            self.assertEqual(result["logs/dummy.log"], "startup refused")
+            self.assertNotIn("logs/qualification-dummy.log", result)

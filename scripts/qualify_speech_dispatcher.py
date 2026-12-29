@@ -13,6 +13,34 @@ import time
 DISPATCHER = Path("/usr/bin/speech-dispatcher")
 DUMMY = Path("/usr/lib64/speech-dispatcher-modules/sd_dummy")
 MODULE = "qualification-dummy"
+LOG_TAIL_BYTES = 2048
+
+
+class QualificationError(RuntimeError):
+    def __init__(self, message, exit_code, diagnostics):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.diagnostics = diagnostics
+
+
+def collect_diagnostics(root):
+    """Read bounded tails of only this test's known private log files."""
+    result = {}
+    for relative in ("launcher.log", "logs/speech-dispatcher.log",
+                     "logs/qualification-dummy.log", "logs/dummy.log",
+                     "logs/espeak-ng-fallback.log"):
+        path = root / relative
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - LOG_TAIL_BYTES))
+                tail = stream.read(LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+            if tail.strip():
+                result[relative] = tail
+        except OSError:
+            result[relative] = "log unavailable"
+    return result
 
 
 def read_modules(stream):
@@ -83,9 +111,15 @@ def qualify():
         for name in ("config", "modules", "logs", "home", "cache", "data", "runtime"):
             (root / name).mkdir(mode=0o700)
         (root / "modules" / "sd_dummy").symlink_to(DUMMY)
+        # Provide a regular, empty module config rather than an empty path.
+        # Upstream builds a module configuration pathname from this argument.
+        (root / "config" / "modules").mkdir(mode=0o700)
+        (root / "config" / "modules" / "qualification-dummy.conf").write_text(
+            "# Intentionally empty: no speech requested.\n", encoding="ascii"
+        )
         (root / "config" / "speechd.conf").write_text(
-            'LogLevel 2\n'
-            'AddModule "qualification-dummy" "sd_dummy" ""\n'
+            'LogLevel 4\n'
+            'AddModule "qualification-dummy" "sd_dummy" "qualification-dummy.conf"\n'
             'DefaultModule qualification-dummy\n', encoding="ascii"
         )
         env = {
@@ -105,11 +139,19 @@ def qualify():
                 env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 start_new_session=True,
             )
+            failure = None
+            exit_code = None
             try:
                 modules = query(proc, endpoint)
                 require_modules(modules)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                failure = exc
+                exit_code = proc.poll()
             finally:
                 terminate(proc)
+            if failure is not None:
+                raise QualificationError(str(failure), exit_code,
+                                         collect_diagnostics(root)) from failure
     return {"passed": True, "modules": modules, "scope": "private_unix_socket_list_only",
             "speech_requested": False, "activation_authorized": False}
 
@@ -122,6 +164,12 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, on_term)
     try:
         print(json.dumps(qualify(), sort_keys=True))
+    except QualificationError as exc:
+        print(json.dumps({"passed": False, "error": str(exc),
+                          "dispatcher_exit_code": exc.exit_code,
+                          "diagnostics": exc.diagnostics,
+                          "activation_authorized": False}, sort_keys=True))
+        raise SystemExit(1)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         print(json.dumps({"passed": False, "error": str(exc) or type(exc).__name__,
                           "activation_authorized": False}, sort_keys=True))
