@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load verified Cori in a private Speech Dispatcher module, no speech request."""
+"""Qualify verified Cori in a private Speech Dispatcher module."""
 import argparse
 import importlib.util
 from importlib.metadata import version
@@ -105,6 +105,19 @@ def pcm_evidence(root):
             "dispatcher_frames": len(received)}
 
 
+def failure_diagnostics(root):
+    diagnostics = DISPATCHER.collect_diagnostics(root)
+    # Capture before shutdown so the cause is not displaced by cleanup logs.
+    for relative, limit in (("logs/speech-dispatcher.log", 8192),
+                            ("logs/qualification-piper.log", 4096)):
+        path = root / relative
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as log:
+                log.seek(max(0, path.stat().st_size - limit))
+                diagnostics[relative] = log.read(limit).decode("utf-8", "replace")
+    return diagnostics
+
+
 def qualify(candidate, pcm_test=False):
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
     policy = INFERENCE.load_policy()
@@ -157,15 +170,10 @@ def qualify(candidate, pcm_test=False):
                     evidence = pcm_evidence(root) if pcm_test else None
                 except (OSError, ValueError, RuntimeError, INFERENCE.InferenceError) as exc:
                     failure, code = exc, proc.poll()
+                    diagnostics = failure_diagnostics(root)
                 finally:
                     DISPATCHER.terminate(proc)
                 if failure is not None:
-                    diagnostics = DISPATCHER.collect_diagnostics(root)
-                    module_log = root / "logs/qualification-piper.log"
-                    if module_log.is_file() and not module_log.is_symlink():
-                        with module_log.open("rb") as log:
-                            log.seek(max(0, module_log.stat().st_size - DISPATCHER.LOG_TAIL_BYTES))
-                            diagnostics["logs/qualification-piper.log"] = log.read(DISPATCHER.LOG_TAIL_BYTES).decode("utf-8", "replace")
                     raise DISPATCHER.QualificationError(str(failure), code, diagnostics)
             if pcm_test:
                 return {"passed": True, "modules": modules, "voices": voices,

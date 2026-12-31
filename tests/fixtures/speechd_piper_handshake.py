@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Qualification-only module: handshake and voice listing, never speech."""
+"""Qualification-only module: handshake and explicit fixed-text null PCM test."""
 import json
 import importlib.util
 from pathlib import Path
@@ -34,6 +34,28 @@ def parameters(stream):
             raise ValueError("invalid module parameters")
         values[key] = value
     raise ValueError("too many parameters")
+
+
+def read_fixed_message(stream):
+    """Consume the whole bounded dot-terminated block before deciding."""
+    lines = []
+    length = 0
+    for _ in range(8):
+        line = read_line(stream)
+        if line == ".":
+            text = "\n".join(lines)
+            if " ".join(text.split()) != PCM_TEST_TEXT:
+                print(f"FIXED_TEXT_REFUSED length={len(text)} received={text[:160]!r}",
+                      file=sys.stderr, flush=True)
+                return False
+            return True
+        if line.startswith(".."):
+            line = line[1:]
+        length += len(line)
+        if length > 512:
+            raise ValueError("qualification message too large")
+        lines.append(line)
+    raise ValueError("unterminated qualification message")
 
 
 def audio_frames(pcm):
@@ -88,15 +110,16 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm):
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             parameters(stream)
+            print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
             reply("203 OK SETTINGS RECEIVED")
         elif command == "SPEAK" and engine is not None and server_audio:
             reply("202 OK RECEIVING MESSAGE")
-            text = read_line(stream)
-            if read_line(stream) != "." or text != PCM_TEST_TEXT:
+            if not read_fixed_message(stream):
                 reply("301 ERROR CANT SPEAK")
                 return
             reply("200 OK SPEAKING", "701 BEGIN")
-            result = engine.synthesize(text, emit, lambda: False)
+            print("QUALIFICATION_TEXT_ACCEPTED", file=sys.stderr, flush=True)
+            result = engine.synthesize(PCM_TEST_TEXT, emit, lambda: False)
             if result["outcome"] != "completed" or result["pcm_bytes"] <= 0:
                 raise ValueError("qualification synthesis failed")
             print(f"QUALIFICATION_PCM_BYTES={result['pcm_bytes']}", file=sys.stderr, flush=True)
@@ -105,6 +128,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm):
             reply("210 OK QUIT")
             return
         elif command in ("SPEAK", "CHAR", "KEY", "SOUND_ICON"):
+            print(f"QUALIFICATION_SPEECH_REFUSED command={command} server_audio={server_audio}", file=sys.stderr, flush=True)
             reply("301 ERROR CANT SPEAK")
         else:
             reply("300 ERR UNKNOWN COMMAND")
@@ -132,7 +156,7 @@ def main():
     except EOFError:
         return 0
     except Exception as exc:
-        print(type(exc).__name__, file=sys.stderr, flush=True)
+        print(f"QUALIFICATION_ERROR {type(exc).__name__}: {str(exc)[:160]}", file=sys.stderr, flush=True)
         return 1
     return 0
 

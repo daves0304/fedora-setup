@@ -84,7 +84,7 @@ class HandshakeTests(unittest.TestCase):
         self.assertEqual(emitted, [b"\x01\x00"])
         self.assertIn("701 BEGIN", out.getvalue())
         self.assertIn("702 END", out.getvalue())
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             MODULE.serve(io.StringIO("INIT\nAUDIO\naudio_output_method=server\n.\nSPEAK\nnot approved\n.\n"),
                          lambda: voice, factory, emitted.append)
         self.assertEqual(len(emitted), 1)
@@ -114,3 +114,25 @@ class PCMProbeTests(unittest.TestCase):
             path.write_text("Got audio: eventually 2 bytes\n")
             with self.assertRaises(ValueError):
                 PROBE.pcm_evidence(root)
+
+
+class FixedMessageTests(unittest.TestCase):
+    def test_fixed_text_allows_only_whitespace_changes(self):
+        for text in ("Cori qualification\n.\n", "  Cori qualification \n\n.\n",
+                     "Cori\nqualification\n.\n"):
+            self.assertTrue(MODULE.read_fixed_message(io.StringIO(text)))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(MODULE.read_fixed_message(io.StringIO("Cori qualification altered\n.\n")))
+        with self.assertRaises(ValueError):
+            MODULE.read_fixed_message(io.StringIO("x" * 513 + "\n.\n"))
+
+    def test_failure_log_tails_are_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "logs/speech-dispatcher.log").write_text("x" * 9000 + "cause")
+            (root / "logs/qualification-piper.log").write_text("FIXED_TEXT_REFUSED")
+            result = PROBE.failure_diagnostics(root)
+            self.assertEqual(len(result["logs/speech-dispatcher.log"]), 8192)
+            self.assertTrue(result["logs/speech-dispatcher.log"].endswith("cause"))
+            self.assertEqual(result["logs/qualification-piper.log"], "FIXED_TEXT_REFUSED")
