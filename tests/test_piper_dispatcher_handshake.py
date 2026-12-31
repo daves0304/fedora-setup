@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -45,3 +46,71 @@ class HandshakeTests(unittest.TestCase):
     def test_wrong_model_format(self):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
             MODULE.serve(io.StringIO("INIT\n"), lambda: SimpleNamespace(config=SimpleNamespace(sample_rate=44100)))
+
+    def test_pcm_frames_preserve_binary_escape_and_boundaries(self):
+        pcm = b"\x00\x0a\x7d\x01" * 3000
+        frames = list(MODULE.audio_frames(pcm))
+        self.assertEqual(len(frames), 2)
+        decoded = bytearray()
+        for frame in frames:
+            header, payload = frame.split(b"\x00", 1)
+            self.assertIn(b"705-big_endian=0", header)
+            self.assertTrue(payload.endswith(b"\n705 AUDIO\n"))
+            escaped = payload[:-len(b"\n705 AUDIO\n")]
+            self.assertNotIn(b"\n", escaped)
+            i = 0
+            while i < len(escaped):
+                if escaped[i] == 0x7d:
+                    i += 1
+                    decoded.append(escaped[i] ^ 0x20)
+                else:
+                    decoded.append(escaped[i])
+                i += 1
+        self.assertEqual(bytes(decoded), pcm)
+
+    def test_pcm_mode_only_accepts_fixed_text(self):
+        voice = SimpleNamespace(config=SimpleNamespace(sample_rate=22050))
+        emitted = []
+        def factory(_):
+            def synthesize(text, consume, cancelled):
+                self.assertEqual(text, MODULE.PCM_TEST_TEXT)
+                consume(b"\x01\x00")
+                return {"outcome": "completed", "pcm_bytes": 2}
+            return SimpleNamespace(synthesize=synthesize)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            MODULE.serve(io.StringIO("INIT\nAUDIO\naudio_output_method=server\n.\nSET\nrate=0\n.\nSPEAK\nCori qualification\n.\nQUIT\n"),
+                         lambda: voice, factory, emitted.append)
+        self.assertEqual(emitted, [b"\x01\x00"])
+        self.assertIn("701 BEGIN", out.getvalue())
+        self.assertIn("702 END", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            MODULE.serve(io.StringIO("INIT\nAUDIO\naudio_output_method=server\n.\nSPEAK\nnot approved\n.\n"),
+                         lambda: voice, factory, emitted.append)
+        self.assertEqual(len(emitted), 1)
+
+
+PROBE_SPEC = importlib.util.spec_from_file_location(
+    "probe", Path(__file__).resolve().parents[1] / "scripts/qualify_piper_dispatcher.py")
+PROBE = importlib.util.module_from_spec(PROBE_SPEC)
+PROBE_SPEC.loader.exec_module(PROBE)
+
+
+class PCMProbeTests(unittest.TestCase):
+    def test_notification_frame(self):
+        self.assertEqual(PROBE.read_frame(io.BytesIO(b"701-12\r\n701-4\r\n701 BEGIN\r\n")),
+                         (701, ["12", "4"]))
+        with self.assertRaises(ValueError):
+            PROBE.read_frame(io.BytesIO(b"701-12\r\n702 END\r\n"))
+
+    def test_exact_byte_evidence_and_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "logs/qualification-piper.log").write_text("QUALIFICATION_PCM_BYTES=12\n")
+            path = root / "logs/speech-dispatcher.log"
+            path.write_text("Got audio: eventually 8 bytes\nGot audio: eventually 4 bytes\n")
+            self.assertEqual(PROBE.pcm_evidence(root)["dispatcher_pcm_bytes"], 12)
+            path.write_text("Got audio: eventually 2 bytes\n")
+            with self.assertRaises(ValueError):
+                PROBE.pcm_evidence(root)
