@@ -17,6 +17,12 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = "qualification-piper"
 PCM_TEST_TEXT = "Cori qualification"
+P20_LONG_TEXT = ("Cori is reading a longer qualification passage. "
+                 "The first sentence checks ordinary speech generation. "
+                 "The next sentence continues without waiting for a command. "
+                 "The remaining sentences allow interruption during streaming. "
+                 "A new request should succeed after cancellation. "
+                 "The final sentence ends the test")
 P19_FRAME_BYTES = 10000
 P19_TIMEOUT = 5.0
 P19_QUIET_SECONDS = 0.25
@@ -143,11 +149,13 @@ class InterruptionProbe:
         self.client_id = client_id
         return code, message
 
-    def submit(self):
+    def submit(self, text=PCM_TEST_TEXT):
+        if text not in (PCM_TEST_TEXT, P20_LONG_TEXT):
+            raise ValueError("unexpected qualification text")
         self.send("SPEAK")
         if read_frame(self.stream) != (230, []):
             raise ValueError("P19 SSIP SPEAK refused")
-        self.client.sendall(PCM_TEST_TEXT.encode("ascii") + b"\r\n.\r\n")
+        self.client.sendall(text.encode("ascii") + b"\r\n.\r\n")
         early = []
         # Speech may begin/end before the queued reply reaches the client.
         for _ in range(4):
@@ -169,14 +177,14 @@ class InterruptionProbe:
             if self.event(*read_frame(self.stream)) != wanted:
                 raise ValueError("P19 wrong speech lifecycle or identity")
 
-    def cancel(self, active, queued):
-        expected = {active, queued}
+    def cancel(self, active, queued=None):
+        expected = {active} if queued is None else {active, queued}
         cancelled = {}
         ack = None
         started = time.monotonic()
         self.send("CANCEL SELF")
         # Queued/active cancellation may interleave with the command reply.
-        for _ in range(3):
+        for _ in range(len(expected) + 1):
             code, data = read_frame(self.stream)
             elapsed = time.monotonic() - started
             if elapsed > P19_TIMEOUT:
@@ -190,9 +198,11 @@ class InterruptionProbe:
             cancelled[message] = elapsed
         if ack is None or set(cancelled) != expected:
             raise ValueError("P19 incomplete cancellation evidence")
-        return {"active_cancel_seconds": round(cancelled[active], 6),
-                "queued_cancel_seconds": round(cancelled[queued], 6),
-                "cancel_ack_seconds": round(ack, 6)}
+        timing = {"active_cancel_seconds": round(cancelled[active], 6),
+                  "cancel_ack_seconds": round(ack, 6)}
+        if queued is not None:
+            timing["queued_cancel_seconds"] = round(cancelled[queued], 6)
+        return timing
 
 
 def read_p19_log(root, relative):
@@ -298,6 +308,112 @@ def interruption_evidence(root):
             "dispatcher_queue_clear_logged": "Clearing playback queue." in daemon_log}
 
 
+def wait_for_p20_stage(root, number, after_pcm):
+    """Observe native progress, never hold the module at a cancellation gate."""
+    deadline = time.monotonic() + P19_TIMEOUT
+    while time.monotonic() < deadline:
+        module_log, daemon_log = read_p19_logs(root)
+        groups = dispatcher_frame_groups(daemon_log)
+        if (f"P20_RESULT {number} " in module_log or "P20_ERROR " in module_log
+                or len(groups) > number):
+            raise ValueError("P20 synthesis finished before requested cancellation stage")
+        if f"P20_ENTER {number}\n" in module_log and len(groups) == number:
+            if after_pcm:
+                if groups[-1]:
+                    return
+            else:
+                if f"P20_FRAME {number} " in module_log or groups[-1]:
+                    raise ValueError("P20 missed pre-PCM cancellation window")
+                return
+        time.sleep(0.002)
+    raise ValueError("P20 requested cancellation stage not observed")
+
+
+def async_interruption_query(endpoint, root):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(P19_TIMEOUT)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            probe = InterruptionProbe(client, stream)
+            probe.setup()
+            requests = []
+            for number in range(1, 6):
+                cancel = number in (2, 4)
+                message, early = probe.submit(P20_LONG_TEXT if cancel else PCM_TEST_TEXT)
+                probe.lifecycle(message, early, (701,) if cancel else (701, 702))
+                item = {"message_id": message, "outcome": "cancelled" if cancel else "completed"}
+                if cancel:
+                    wait_for_p20_stage(root, number, after_pcm=number == 4)
+                    item["stage"] = "after_decoded_pcm" if number == 4 else "before_pcm"
+                    item.update(probe.cancel(message))
+                requests.append(item)
+            client.settimeout(P19_QUIET_SECONDS)
+            try:
+                stream.peek(1)
+            except socket.timeout:
+                pass
+            else:
+                raise ValueError("P20 unexpected SSIP data or close after recovery")
+            return {"client_id": probe.client_id, "requests": requests,
+                    "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
+
+
+def async_interruption_evidence(root):
+    module_log, daemon_log = read_p19_logs(root)
+    lines = [line for line in module_log.splitlines() if line.startswith("P20_")]
+    parts = re.split(r"Command sent to output module: \|SPEAK\n\|", daemon_log)
+    event_pattern = r"Got audio: eventually (\d+) bytes|Discarding audio still coming from the synth"
+    if (not lines or lines.pop(0) != "P20_MODEL_LOADED" or len(parts) != 6
+            or re.search(event_pattern, parts[0]) or "Opening audio failed:" in daemon_log):
+        raise ValueError("P20 unexpected model, audio or request count")
+    evidence = []
+    for number, part in enumerate(parts[1:], 1):
+        if lines[:2] != [f"P20_START {number}", f"P20_ENTER {number}"]:
+            raise ValueError("P20 unexpected request start")
+        del lines[:2]
+        emitted = []
+        while lines and (match := re.fullmatch(rf"P20_FRAME {number} (\d+)", lines[0])):
+            emitted.append(int(match[1]))
+            lines.pop(0)
+            if not 0 < emitted[-1] <= P19_FRAME_BYTES or emitted[-1] % 2:
+                raise ValueError("P20 invalid PCM frame")
+        cancelled = number in (2, 4)
+        if cancelled:
+            if not lines or lines.pop(0) != f"P20_STOP {number}":
+                raise ValueError("P20 missing independently processed STOP")
+        outcome = "cancelled" if cancelled else "completed"
+        match = re.fullmatch(rf"P20_RESULT {number} {outcome} (\d+) (\d+) (\d+) (\d+|-)",
+                             lines.pop(0) if lines else "")
+        if (match is None or int(match[1]) != sum(emitted) or int(match[2]) != len(emitted)
+                or not sum(emitted) <= int(match[3]) <= 60 * 22050 * 2):
+            raise ValueError("P20 terminal outcome or PCM count mismatch")
+        events = [int(m[1]) if m[1] else None for m in re.finditer(event_pattern, part)]
+        discarded = events.count(None)
+        decoded = [n for n in events if n is not None]
+        # STOP may cause already-emitted audio to be discarded before decoding.
+        # Every frame must be accounted for, with discards only as a suffix.
+        if events != decoded + [None] * discarded or len(events) != len(emitted) or decoded != emitted[:len(decoded)]:
+            raise ValueError("P20 emitted and dispatcher PCM frame evidence differs")
+        cleared = "Clearing playback queue." in part
+        if cancelled:
+            if match[4] == "-" or int(match[4]) > P19_TIMEOUT * 1e9 or not cleared:
+                raise ValueError("P20 incomplete stop or queue clear evidence")
+            if (number == 2 and emitted) or (number == 4 and not decoded):
+                raise ValueError("P20 cancellation stage was missed")
+        elif (match[4] != "-" or discarded or not decoded or int(match[3]) != sum(emitted)):
+            raise ValueError("P20 incomplete recovery PCM or unexpected discard")
+        evidence.append({"outcome": outcome, "module_pcm_bytes": sum(emitted),
+                         "engine_chunk_bytes": int(match[3]), "module_frames": len(emitted),
+                         "dispatcher_decoded_bytes": sum(decoded), "dispatcher_decoded_frames": len(decoded),
+                         "dispatcher_discarded_frames": discarded,
+                         "queue_clear_logged": cleared,
+                         "stop_to_module_terminal_seconds": round(int(match[4]) / 1e9, 6)
+                         if cancelled else None})
+    if lines:
+        raise ValueError("P20 extra module activity after final recovery")
+    return {"model_loads": 1, "module_requests": 5, "requests": evidence}
+
+
 def failure_diagnostics(root):
     diagnostics = DISPATCHER.collect_diagnostics(root)
     # Capture before shutdown so the cause is not displaced by cleanup logs.
@@ -311,8 +427,9 @@ def failure_diagnostics(root):
     return diagnostics
 
 
-def qualify(candidate, pcm_test=False, interruption_test=False):
-    INFERENCE.require(not (pcm_test and interruption_test), "Select one qualification mode")
+def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False):
+    INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test)) <= 1,
+                      "Select one qualification mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
     policy = INFERENCE.load_policy()
     INFERENCE.require(version("piper-tts") == policy["runtime_version"], "Unreviewed Piper runtime")
@@ -329,15 +446,17 @@ def qualify(candidate, pcm_test=False, interruption_test=False):
             module.chmod(0o700)
             config = root / "config/modules/qualification-piper.json"
             settings = {"verified_model": str(root / "model" / (INFERENCE.VOICE + ".onnx"))}
-            if pcm_test or interruption_test:
+            if pcm_test or interruption_test or async_interruption_test:
                 engine = root / "piper_engine.py"
                 shutil.copyfile(ROOT / "roles/fedora_accessibility_speech/files/piper_engine.py", engine)
                 settings["engine"] = str(engine)
             if interruption_test:
                 settings["interruption_test"] = True
+            if async_interruption_test:
+                settings["async_interruption_test"] = True
             config.write_text(json.dumps(settings))
             (root / "config/speechd.conf").write_text(
-                ('LogLevel 5\n' if pcm_test or interruption_test else 'LogLevel 4\n') +
+                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test else 'LogLevel 4\n') +
                 'AudioOutputMethod "alsa"\nAudioALSADevice "qualification_null"\n'
                 'AddModule "qualification-piper" "qualification_piper" "qualification-piper.json"\n'
                 'DefaultModule qualification-piper\n', encoding="ascii")
@@ -362,7 +481,11 @@ def qualify(candidate, pcm_test=False, interruption_test=False):
                     INFERENCE.require(modules == [MODULE], "Unexpected effective module set")
                     voices = voice_query(endpoint)
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
-                    if interruption_test:
+                    if async_interruption_test:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = async_interruption_query(endpoint, root)
+                        evidence = async_interruption_evidence(root)
+                    elif interruption_test:
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = interruption_query(endpoint, root)
                         evidence = interruption_evidence(root)
@@ -376,6 +499,14 @@ def qualify(candidate, pcm_test=False, interruption_test=False):
                     DISPATCHER.terminate(proc)
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure), code, diagnostics)
+            if async_interruption_test:
+                return {"passed": True, "modules": modules, "voices": voices,
+                        "model_verified": True, "scope": "private_ungated_cooperative_cancellation",
+                        "speech_requested": True, "audio_target": "private_alsa_null",
+                        "dispatcher_version": dispatcher_version, "speech": speech, "pcm": evidence,
+                        "controlled_gate": False, "protocol_interruption_tested": True,
+                        "native_inference_preemption_tested": False, "audible_playback_tested": False,
+                        "audible_interruption_tested": False, "activation_authorized": False}
             if interruption_test:
                 return {"passed": True, "modules": modules, "voices": voices,
                         "model_verified": True, "scope": "private_controlled_first_frame_cancellation",
@@ -407,9 +538,11 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pcm-test", action="store_true")
     mode.add_argument("--interruption-test", action="store_true")
+    mode.add_argument("--async-interruption-test", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test), indent=2))
+        print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test,
+                                 args.async_interruption_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))

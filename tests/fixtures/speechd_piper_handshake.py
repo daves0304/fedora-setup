@@ -1,13 +1,22 @@
 #!/usr/bin/python3 -I
-"""Qualification-only module: handshake, fixed PCM and controlled interruption."""
+"""Qualification-only module: handshake, fixed PCM and interruption."""
 import json
 import importlib.util
+import os
 from pathlib import Path
 import select
 import sys
+import threading
+import time
 
 VOICE = "en_GB-cori-medium"
 PCM_TEST_TEXT = "Cori qualification"
+P20_LONG_TEXT = ("Cori is reading a longer qualification passage. "
+                 "The first sentence checks ordinary speech generation. "
+                 "The next sentence continues without waiting for a command. "
+                 "The remaining sentences allow interruption during streaming. "
+                 "A new request should succeed after cancellation. "
+                 "The final sentence ends the test")
 MAX_FRAME_BYTES = 10000
 
 
@@ -37,7 +46,7 @@ def parameters(stream):
     raise ValueError("too many parameters")
 
 
-def read_fixed_message(stream):
+def read_fixed_message(stream, expected=PCM_TEST_TEXT):
     """Consume the whole bounded dot-terminated block before deciding."""
     lines = []
     length = 0
@@ -50,7 +59,15 @@ def read_fixed_message(stream):
             candidate = text
             if text.startswith("<speak>") and text.endswith("</speak>"):
                 candidate = text[len("<speak>"):-len("</speak>")]
-            if " ".join(candidate.split()) != PCM_TEST_TEXT:
+            # For the one longer P20 literal, also recognize exactly the
+            # sequential sentence-boundary marks inserted by speechd 0.12.1.
+            allowed = {expected}
+            if expected == P20_LONG_TEXT and candidate != text:
+                sentences = expected.split(". ")
+                marked = "".join(f'{sentence}.<mark name="__spd_{i}"/> '
+                                 for i, sentence in enumerate(sentences[:-1])) + sentences[-1]
+                allowed.add(marked)
+            if " ".join(candidate.split()) not in allowed:
                 print(f"FIXED_TEXT_REFUSED length={len(text)} received={text[:160]!r}",
                       file=sys.stderr, flush=True)
                 return False
@@ -127,8 +144,109 @@ def p19_speak(engine, emit, stream, number, wait_stop):
     reply("703 STOP" if stopped else "702 END")
 
 
+class AsyncQualification:
+    """P20 only: independent command reader, single PCM writer, no test gate."""
+
+    def __init__(self, engine, emit, fatal=os._exit):
+        self.engine = engine
+        self.emit = emit
+        self.fatal = fatal
+        self.lock = threading.Lock()
+        self.active = None
+        self.worker = None
+        self.number = 0
+        self.log("P20_MODEL_LOADED")
+
+    @staticmethod
+    def log(message):
+        print(message, file=sys.stderr, flush=True)
+
+    def expected_text(self):
+        if self.number >= 5:
+            raise ValueError("unexpected extra P20 request")
+        return P20_LONG_TEXT if self.number in (1, 3) else PCM_TEST_TEXT
+
+    def start(self, text):
+        with self.lock:
+            if self.active is not None or text != self.expected_text():
+                raise ValueError("unexpected P20 synthesis request")
+            self.number += 1
+            number = self.number
+            cancel = threading.Event()
+            self.active = cancel
+            self.stop_ns = None
+            reply("200 OK SPEAKING", "701 BEGIN")
+            self.worker = threading.Thread(target=self.run, args=(number, text, cancel), daemon=True)
+            self.worker.start()
+
+    def stop(self):
+        # Never acquire a lock held during PCM writes or native synthesis.
+        with self.lock:
+            if self.active is not None and not self.active.is_set():
+                self.stop_ns = time.monotonic_ns()
+                self.active.set()
+                self.log(f"P20_STOP {self.number}")
+
+    def idle(self):
+        with self.lock:
+            return self.active is None
+
+    def drain(self):
+        self.stop()
+        if self.worker is not None:
+            self.worker.join(5)
+            if self.worker.is_alive():
+                raise ValueError("P20 worker did not exit")
+
+    def run(self, number, text, cancel):
+        total = frames = 0
+        entered = False
+
+        def cancelled():
+            nonlocal entered
+            if not entered:
+                entered = True
+                self.log(f"P20_ENTER {number}")
+            return cancel.is_set()
+
+        def consume(pcm):
+            nonlocal total, frames
+            for offset in range(0, len(pcm), MAX_FRAME_BYTES):
+                piece = pcm[offset:offset + MAX_FRAME_BYTES]
+                # Claim a frame before STOP can be recorded. Release the
+                # lock before I/O; at most this one claimed frame is in flight.
+                with self.lock:
+                    if cancel.is_set():
+                        return
+                    self.log(f"P20_FRAME {number} {len(piece)}")
+                self.emit(piece)
+                total += len(piece)
+                frames += 1
+
+        try:
+            self.log(f"P20_START {number}")
+            result = self.engine.synthesize(text, consume, cancelled)
+            with self.lock:
+                stopped = cancel.is_set()
+                outcome = "cancelled" if stopped else "completed"
+                if (result["outcome"] != outcome or result["pcm_bytes"] < total
+                        or (not stopped and (total <= 0 or result["pcm_bytes"] != total))):
+                    raise ValueError("P20 synthesis outcome or coverage mismatch")
+                latency = str(time.monotonic_ns() - self.stop_ns) if stopped else "-"
+                self.log(f"P20_RESULT {number} {outcome} {total} {frames} "
+                         f"{result['pcm_bytes']} {latency}")
+                # All synthesis and PCM writes have finished, including iterator
+                # cleanup. No new request may acquire state until terminal reply.
+                self.active = None
+                reply("703 STOP" if stopped else "702 END")
+        except Exception as exc:
+            self.log(f"P20_ERROR {type(exc).__name__}: {str(exc)[:160]}")
+            # Private module must fail closed, even with stdin reader blocked.
+            self.fatal(1)
+
+
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
-          interruption_test=False, wait_stop=wait_for_stop):
+          interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -136,8 +254,11 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     if voice.config.sample_rate != 22050:
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
-    if interruption_test and engine is None:
-        raise ValueError("P19 requires the persistent engine")
+    if (interruption_test or async_interruption_test) and engine is None:
+        raise ValueError("P19/P20 requires the persistent engine")
+    if interruption_test and async_interruption_test:
+        raise ValueError("select one interruption mode")
+    async_speech = AsyncQualification(engine, emit) if async_interruption_test else None
     number = 0
     if interruption_test:
         print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
@@ -145,6 +266,8 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
         command = read_line(stream)
+        if async_speech and not async_speech.idle() and command not in ("STOP", "QUIT"):
+            raise ValueError("unexpected P20 command during active synthesis")
         if command == "AUDIO":
             reply("207 OK RECEIVING AUDIO SETTINGS")
             settings = parameters(stream)
@@ -171,9 +294,13 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             reply("203 OK SETTINGS RECEIVED")
         elif command == "SPEAK" and engine is not None and server_audio:
             reply("202 OK RECEIVING MESSAGE")
-            if not read_fixed_message(stream):
+            expected = async_speech.expected_text() if async_speech else PCM_TEST_TEXT
+            if not read_fixed_message(stream, expected):
                 reply("301 ERROR CANT SPEAK")
                 return
+            if async_speech:
+                async_speech.start(expected)
+                continue
             reply("200 OK SPEAKING", "701 BEGIN")
             print("QUALIFICATION_TEXT_ACCEPTED", file=sys.stderr, flush=True)
             if interruption_test:
@@ -185,10 +312,14 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
                     raise ValueError("qualification synthesis failed")
                 print(f"QUALIFICATION_PCM_BYTES={result['pcm_bytes']}", file=sys.stderr, flush=True)
                 reply("702 END")
+        elif command == "STOP" and async_speech:
+            async_speech.stop()
         elif command == "STOP" and interruption_test:
             # Idle STOP, including daemon shutdown, has no asynchronous event.
             pass
         elif command == "QUIT":
+            if async_speech:
+                async_speech.drain()
             reply("210 OK QUIT")
             return
         elif command in ("SPEAK", "CHAR", "KEY", "SOUND_ICON"):
@@ -202,10 +333,13 @@ def main():
     try:
         config = json.loads(Path(sys.argv[1]).read_text())
         if set(config) not in ({"verified_model"}, {"verified_model", "engine"},
-                               {"verified_model", "engine", "interruption_test"}):
+                               {"verified_model", "engine", "interruption_test"},
+                               {"verified_model", "engine", "async_interruption_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
+        if "async_interruption_test" in config and config["async_interruption_test"] is not True:
+            raise ValueError("unexpected async interruption qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -220,7 +354,8 @@ def main():
             spec.loader.exec_module(module)
             engine_factory = module.PersistentPiperEngine
         serve(sys.stdin, lambda: PiperVoice.load(str(model)), engine_factory,
-              interruption_test=config.get("interruption_test", False))
+              interruption_test=config.get("interruption_test", False),
+              async_interruption_test=config.get("async_interruption_test", False))
     except EOFError:
         return 0
     except Exception as exc:
