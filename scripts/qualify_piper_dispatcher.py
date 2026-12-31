@@ -27,6 +27,8 @@ P19_FRAME_BYTES = 10000
 P19_TIMEOUT = 5.0
 P19_QUIET_SECONDS = 0.25
 MAX_P19_LOG_BYTES = 2 * 1024 * 1024
+P21_PLAY_SECONDS = 1.5
+P21_LISTEN_SECONDS = 1.5
 
 
 def load_local(name):
@@ -38,6 +40,7 @@ def load_local(name):
 
 INFERENCE = load_local("qualify_piper_inference")
 DISPATCHER = load_local("qualify_speech_dispatcher")
+AUDIO_ROUTE = load_local("qualify_piper_audio_route")
 
 
 def voice_query(endpoint):
@@ -358,12 +361,13 @@ def async_interruption_query(endpoint, root):
                     "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
 
 
-def async_interruption_evidence(root):
+def async_interruption_evidence(root, audible=False):
     module_log, daemon_log = read_p19_logs(root)
     lines = [line for line in module_log.splitlines() if line.startswith("P20_")]
     parts = re.split(r"Command sent to output module: \|SPEAK\n\|", daemon_log)
     event_pattern = r"Got audio: eventually (\d+) bytes|Discarding audio still coming from the synth"
-    if (not lines or lines.pop(0) != "P20_MODEL_LOADED" or len(parts) != 6
+    request_count = 3 if audible else 5
+    if (not lines or lines.pop(0) != "P20_MODEL_LOADED" or len(parts) != request_count + 1
             or re.search(event_pattern, parts[0]) or "Opening audio failed:" in daemon_log):
         raise ValueError("P20 unexpected model, audio or request count")
     evidence = []
@@ -378,10 +382,14 @@ def async_interruption_evidence(root):
             if not 0 < emitted[-1] <= P19_FRAME_BYTES or emitted[-1] % 2:
                 raise ValueError("P20 invalid PCM frame")
         cancelled = number in (2, 4)
-        if cancelled:
+        # When real playback is slower than synthesis, the engine may finish
+        # while the daemon still owns queued/playing audio. In P21 only,
+        # allow daemon-side cancellation of that already-completed synthesis.
+        module_cancelled = cancelled and (not audible or lines[:1] == [f"P20_STOP {number}"])
+        if module_cancelled:
             if not lines or lines.pop(0) != f"P20_STOP {number}":
                 raise ValueError("P20 missing independently processed STOP")
-        outcome = "cancelled" if cancelled else "completed"
+        outcome = "cancelled" if module_cancelled else "completed"
         match = re.fullmatch(rf"P20_RESULT {number} {outcome} (\d+) (\d+) (\d+) (\d+|-)",
                              lines.pop(0) if lines else "")
         if (match is None or int(match[1]) != sum(emitted) or int(match[2]) != len(emitted)
@@ -396,10 +404,20 @@ def async_interruption_evidence(root):
             raise ValueError("P20 emitted and dispatcher PCM frame evidence differs")
         cleared = "Clearing playback queue." in part
         if cancelled:
-            if match[4] == "-" or int(match[4]) > P19_TIMEOUT * 1e9 or not cleared:
+            if not cleared or (module_cancelled and
+                               (match[4] == "-" or int(match[4]) > P19_TIMEOUT * 1e9)):
                 raise ValueError("P20 incomplete stop or queue clear evidence")
-            if (number == 2 and emitted) or (number == 4 and not decoded):
+            if not audible and ((number == 2 and emitted) or (number == 4 and not decoded)):
                 raise ValueError("P20 cancellation stage was missed")
+            if audible:
+                if not decoded:
+                    raise ValueError("P21 no decoded PCM before audible-stage cancellation")
+                if not module_cancelled and (
+                        match[4] != "-" or int(match[3]) != sum(emitted)
+                        or not any(marker in part for marker in (
+                            "module is already done, stop speak_queue directly",
+                            "we sent STOP too late, now tell the speak queue"))):
+                    raise ValueError("P21 missing daemon-side cancellation of completed synthesis")
         elif (match[4] != "-" or discarded or not decoded or int(match[3]) != sum(emitted)):
             raise ValueError("P20 incomplete recovery PCM or unexpected discard")
         evidence.append({"outcome": outcome, "module_pcm_bytes": sum(emitted),
@@ -408,10 +426,77 @@ def async_interruption_evidence(root):
                          "dispatcher_discarded_frames": discarded,
                          "queue_clear_logged": cleared,
                          "stop_to_module_terminal_seconds": round(int(match[4]) / 1e9, 6)
-                         if cancelled else None})
+                         if module_cancelled else None})
     if lines:
         raise ValueError("P20 extra module activity after final recovery")
-    return {"model_loads": 1, "module_requests": 5, "requests": evidence}
+    return {"model_loads": 1, "module_requests": request_count, "requests": evidence}
+
+
+def wait_for_p21_stream(proc, root, env, route, number):
+    deadline = time.monotonic() + P19_TIMEOUT
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise ValueError("P21 private daemon exited before playback observation")
+        _, daemon_log = read_p19_logs(root)
+        groups = dispatcher_frame_groups(daemon_log)
+        if len(groups) > number:
+            raise ValueError("P21 unexpected additional speech request")
+        if len(groups) == number and groups[-1]:
+            index = AUDIO_ROUTE.require_stream(env, route, proc.pid)
+            if index is not None:
+                return index
+        time.sleep(0.02)
+    raise ValueError("P21 expected private playback stream not independently observed")
+
+
+def audible_query(proc, endpoint, root, env, route):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(P19_TIMEOUT)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            probe = InterruptionProbe(client, stream)
+            probe.setup()
+            requests = []
+            for number in range(1, 4):
+                cancel = number == 2
+                message, early = probe.submit(P20_LONG_TEXT if cancel else PCM_TEST_TEXT)
+                probe.lifecycle(message, early, (701,))
+                index = wait_for_p21_stream(proc, root, env, route, number)
+                item = {"message_id": message, "pulse_stream_index": index,
+                        "outcome": "cancelled" if cancel else "completed"}
+                if cancel:
+                    # Client-only listening window; synthesis is never gated.
+                    time.sleep(P21_PLAY_SECONDS)
+                    if AUDIO_ROUTE.require_stream(env, route, proc.pid) != index:
+                        raise ValueError("P21 playback stream changed or disappeared before cancellation")
+                    item.update(probe.cancel(message))
+                else:
+                    probe.lifecycle(message, [], (702,))
+                requests.append(item)
+                if number != 3:
+                    time.sleep(P21_LISTEN_SECONDS)
+            client.settimeout(P19_QUIET_SECONDS)
+            try:
+                stream.peek(1)
+            except socket.timeout:
+                pass
+            else:
+                raise ValueError("P21 unexpected SSIP data or close after recovery")
+            return {"client_id": probe.client_id, "requests": requests,
+                    "cancel_delay_after_stream_observation_seconds": P21_PLAY_SECONDS,
+                    "listening_gap_seconds": P21_LISTEN_SECONDS,
+                    "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
+
+
+def audible_evidence(root):
+    module_log, daemon_log = read_p19_logs(root)
+    launcher = read_p19_log(root, "launcher.log")
+    if ("Using pulse audio output method" not in daemon_log + launcher
+            or any(marker in daemon_log + launcher + module_log for marker in
+                   ("Opening audio failed:", "pa_simple_new() failed", "Pulse ERROR:",
+                    "Audio: pulse_play()", "Can't use pulse:"))):
+        raise ValueError("P21 PulseAudio backend not confirmed or reported an audio error")
+    return async_interruption_evidence(root, audible=True)
 
 
 def failure_diagnostics(root):
@@ -427,8 +512,10 @@ def failure_diagnostics(root):
     return diagnostics
 
 
-def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False):
-    INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test)) <= 1,
+def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False,
+            audio_sink=None):
+    audible_test = audio_sink is not None
+    INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audible_test)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
     policy = INFERENCE.load_policy()
@@ -446,18 +533,23 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             module.chmod(0o700)
             config = root / "config/modules/qualification-piper.json"
             settings = {"verified_model": str(root / "model" / (INFERENCE.VOICE + ".onnx"))}
-            if pcm_test or interruption_test or async_interruption_test:
+            if pcm_test or interruption_test or async_interruption_test or audible_test:
                 engine = root / "piper_engine.py"
                 shutil.copyfile(ROOT / "roles/fedora_accessibility_speech/files/piper_engine.py", engine)
                 settings["engine"] = str(engine)
             if interruption_test:
                 settings["interruption_test"] = True
-            if async_interruption_test:
+            if async_interruption_test or audible_test:
                 settings["async_interruption_test"] = True
             config.write_text(json.dumps(settings))
+            audio_config = 'AudioOutputMethod "alsa"\nAudioALSADevice "qualification_null"\n'
+            if audible_test:
+                pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
+                route = AUDIO_ROUTE.route_snapshot(pulse_env, audio_sink)
+                audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             (root / "config/speechd.conf").write_text(
-                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test else 'LogLevel 4\n') +
-                'AudioOutputMethod "alsa"\nAudioALSADevice "qualification_null"\n'
+                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test else 'LogLevel 4\n') +
+                audio_config +
                 'AddModule "qualification-piper" "qualification_piper" "qualification-piper.json"\n'
                 'DefaultModule qualification-piper\n', encoding="ascii")
             alsa = DISPATCHER.write_null_audio_config(root)
@@ -465,6 +557,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                    "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
                    "XDG_DATA_HOME": str(root / "data"), "XDG_RUNTIME_DIR": str(root / "runtime"),
                    "ALSA_CONFIG_PATH": str(alsa)}
+            if audible_test:
+                env.update(pulse_env)
             endpoint = root / "speechd.sock"
             with (root / "launcher.log").open("wb") as log:
                 proc = subprocess.Popen(
@@ -481,7 +575,11 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(modules == [MODULE], "Unexpected effective module set")
                     voices = voice_query(endpoint)
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
-                    if async_interruption_test:
+                    if audible_test:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = audible_query(proc, endpoint, root, pulse_env, route)
+                        evidence = audible_evidence(root)
+                    elif async_interruption_test:
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = async_interruption_query(endpoint, root)
                         evidence = async_interruption_evidence(root)
@@ -492,13 +590,28 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     else:
                         speech = speak_query(endpoint) if pcm_test else None
                         evidence = pcm_evidence(root) if pcm_test else None
-                except (OSError, ValueError, RuntimeError, INFERENCE.InferenceError) as exc:
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, INFERENCE.InferenceError) as exc:
                     failure, code = exc, proc.poll()
                     diagnostics = failure_diagnostics(root)
                 finally:
                     DISPATCHER.terminate(proc)
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure), code, diagnostics)
+            if audible_test:
+                AUDIO_ROUTE.require_stream_gone(pulse_env, proc.pid)
+                INFERENCE.require(AUDIO_ROUTE.route_snapshot(pulse_env, audio_sink) == route,
+                                  "Audio route or sink volume changed during qualification")
+                return {"passed": True, "modules": modules, "voices": voices,
+                        "model_verified": True, "scope": "private_explicit_pulse_playback_protocol",
+                        "speech_requested": True, "audio_target": "explicit_user_pulse_sink",
+                        "audio_route": route, "dispatcher_version": dispatcher_version,
+                        "speech": speech, "pcm": evidence, "controlled_gate": False,
+                        "protocol_interruption_tested": True, "private_playback_stream_verified": True,
+                        "audio_route_unchanged_at_readback": True,
+                        "private_playback_stream_removed": True,
+                        "operator_audibility_confirmation_required": True,
+                        "native_inference_preemption_tested": False, "audible_playback_tested": False,
+                        "audible_interruption_tested": False, "activation_authorized": False}
             if async_interruption_test:
                 return {"passed": True, "modules": modules, "voices": voices,
                         "model_verified": True, "scope": "private_ungated_cooperative_cancellation",
@@ -539,15 +652,18 @@ if __name__ == "__main__":
     mode.add_argument("--pcm-test", action="store_true")
     mode.add_argument("--interruption-test", action="store_true")
     mode.add_argument("--async-interruption-test", action="store_true")
+    mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
+                      help="explicit audible playback on the previously discovered exact default sink")
     args = parser.parse_args()
     try:
         print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test,
-                                 args.async_interruption_test), indent=2))
+                                 args.async_interruption_test, args.audible_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))
         sys.exit(1)
-    except (OSError, ValueError, RuntimeError, INFERENCE.InferenceError, KeyboardInterrupt) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+            INFERENCE.InferenceError, KeyboardInterrupt) as exc:
         print(json.dumps({"passed": False, "error": str(exc) or type(exc).__name__,
                           "activation_authorized": False}))
         sys.exit(1)
