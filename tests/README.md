@@ -88,3 +88,5 @@ P13 `test_piper_inference.py` verifies SHA256-protected private file copies, tam
 P15 `test_speech_dispatcher_qualification.py` checks bounded SSIP list parsing, exact dummy alias, refusal of extra/absent modules, malformed and unsuccessful responses. Native daemon startup and cleanup qualification remain separate on Fedora; no speech is requested.
 
 P16 `test_piper_engine.py` verifies pure fake-voice streaming, cancellation and reuse, cancellation during generation drops the resulting chunk, unexpected PCM refusal, consumer exception cleanup, reentry refusal and input bounds. Native fixed-text streaming qualification separately uses real Piper and retained voice candidate, no playback or protocol activation.
+
+P17 `test_piper_dispatcher_handshake.py` tests the qualification-only module protocol fixture (INIT/load once, AUDIO server-only, LOGLEVEL, voice listing/filter, QUIT, refusal of speech, malformed input and unexpected sample rate). Physical script separately verifies exact model snapshots and starts private dispatcher; no live configuration or speech.
