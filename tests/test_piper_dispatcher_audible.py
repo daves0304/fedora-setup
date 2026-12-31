@@ -69,7 +69,7 @@ class AudibleClientTests(unittest.TestCase):
                 patch.object(PROBE.time, "sleep"):
             self.assertEqual(PROBE.wait_for_p21_stream(process, root, env, route, 1), 8)
             self.assertEqual(audio.call_count, 2)
-            audio.assert_called_with(env, route, 1234)
+            audio.assert_called_with(env, route, 1234, observe=None)
 
     def test_three_messages_automatic_cancellation_and_recovery(self):
         data = frame(216) + frame(202) + frame(220) * 3

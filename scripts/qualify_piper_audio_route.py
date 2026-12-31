@@ -133,16 +133,59 @@ def private_streams(env, pid):
     return matches
 
 
-def require_stream(env, route, pid):
+def stream_snapshot(item):
+    """Bounded diagnostic projection of one already identity-matched stream.
+
+    Never report other applications, properties, descriptions, credentials or
+    raw pactl output. Preserve absent/malformed status without echoing values.
+    """
+    result = {}
+    fields = (("index", "stream_index"), ("sink", "sink_index"),
+              ("mute", "muted"), ("corked", "corked"),
+              ("sample_specification", "sample_specification"))
+    for key, label in fields:
+        value = item.get(key)
+        if key in ("index", "sink"):
+            valid = type(value) is int and -1 <= value <= 0xffffffff
+        elif key in ("mute", "corked"):
+            valid = type(value) is bool
+        else:
+            valid = isinstance(value, str) and re.fullmatch(
+                r"[A-Za-z0-9_-]{1,16} [0-9]{1,2}ch [0-9]{1,7}Hz", value) is not None
+        result[label] = value if valid else None
+        if not valid:
+            result[label + "_status"] = "missing" if key not in item else "invalid"
+    volume = item.get("volume")
+    if isinstance(volume, dict) and 0 < len(volume) <= 32 and all(
+            isinstance(record, dict) and type(record.get("value")) is int
+            and 0 <= record["value"] <= 0xffffffff for record in volume.values()):
+        values = [record["value"] for record in volume.values()]
+        result["volume"] = {"channels": len(values), "min_raw": min(values), "max_raw": max(values)}
+    else:
+        result["volume"] = {"status": "missing" if "volume" not in item else "invalid"}
+    return result
+
+
+def report_streams(matches, observe, expected_sink_index=None):
+    if observe is not None:
+        observe({"expected_sink_index": expected_sink_index, "match_count": len(matches),
+                 "streams": [stream_snapshot(item) for item in matches[:2]]})
+
+
+def require_stream(env, route, pid, observe=None):
     matches = private_streams(env, pid)
+    report_streams(matches, observe, route["sink_index"])
     # The backend reconnects on sample format change; a stream not yet present
     # or still corked may be observed again, but a wrong route is never accepted.
     require(len(matches) <= 1, "Ambiguous private playback stream")
     if not matches:
         return None
     item = matches[0]
-    require(item.get("sink") == route["sink_index"] and item.get("mute") is False,
-            "Private stream on unexpected sink or muted")
+    require(type(item.get("sink")) is int and item["sink"] >= 0,
+            "Private stream sink index unavailable or invalid")
+    require(item["sink"] == route["sink_index"], "Private stream on unexpected sink")
+    require(type(item.get("mute")) is bool, "Private stream mute readback unavailable or invalid")
+    require(item["mute"] is False, "Private stream muted")
     volume_values(item.get("volume"))
     if item.get("corked") is not False or item.get("sample_specification") != "s16le 1ch 22050Hz":
         return None
@@ -151,10 +194,12 @@ def require_stream(env, route, pid):
     return item["index"]
 
 
-def require_stream_gone(env, pid):
+def require_stream_gone(env, pid, observe=None):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        if not private_streams(env, pid):
+        matches = private_streams(env, pid)
+        report_streams(matches, observe)
+        if not matches:
             return
         time.sleep(0.05)
     raise ValueError("Private playback stream still present after daemon cleanup")

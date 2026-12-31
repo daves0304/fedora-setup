@@ -29,6 +29,9 @@ P19_QUIET_SECONDS = 0.25
 MAX_P19_LOG_BYTES = 2 * 1024 * 1024
 P21_PLAY_SECONDS = 1.5
 P21_LISTEN_SECONDS = 1.5
+P22_TRACE_LIMIT = 24
+P22_RUNS = 3
+P22_BETWEEN_RUN_SECONDS = 3.0
 
 
 def load_local(name):
@@ -432,7 +435,37 @@ def async_interruption_evidence(root, audible=False):
     return {"model_loads": 1, "module_requests": request_count, "requests": evidence}
 
 
-def wait_for_p21_stream(proc, root, env, route, number):
+class StreamTrace:
+    """Bounded, change-only private stream observations, including refusals."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.records = []
+        self.samples = 0
+        self.dropped_records = 0
+
+    def observe(self, stage, request_number=None):
+        def record(observation):
+            elapsed = round(time.monotonic() - self.started, 6)
+            entry = {"stage": stage, "request_number": request_number, **observation}
+            self.samples += 1
+            if self.records and self.records[-1]["observation"] == entry:
+                self.records[-1]["samples"] += 1
+                self.records[-1]["last_seconds"] = elapsed
+                return
+            if len(self.records) == P22_TRACE_LIMIT:
+                self.records.pop(0)
+                self.dropped_records += 1
+            self.records.append({"observation": entry, "first_seconds": elapsed,
+                                 "last_seconds": elapsed, "samples": 1})
+        return record
+
+    def evidence(self):
+        return {"total_samples": self.samples, "dropped_records": self.dropped_records,
+                "records": self.records}
+
+
+def wait_for_p21_stream(proc, root, env, route, number, trace=None):
     deadline = time.monotonic() + P19_TIMEOUT
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -442,14 +475,15 @@ def wait_for_p21_stream(proc, root, env, route, number):
         if len(groups) > number:
             raise ValueError("P21 unexpected additional speech request")
         if len(groups) == number and groups[-1]:
-            index = AUDIO_ROUTE.require_stream(env, route, proc.pid)
+            observer = trace.observe("await_playback", number) if trace else None
+            index = AUDIO_ROUTE.require_stream(env, route, proc.pid, observe=observer)
             if index is not None:
                 return index
         time.sleep(0.02)
     raise ValueError("P21 expected private playback stream not independently observed")
 
 
-def audible_query(proc, endpoint, root, env, route):
+def audible_query(proc, endpoint, root, env, route, trace=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(P19_TIMEOUT)
         client.connect(str(endpoint))
@@ -461,13 +495,14 @@ def audible_query(proc, endpoint, root, env, route):
                 cancel = number == 2
                 message, early = probe.submit(P20_LONG_TEXT if cancel else PCM_TEST_TEXT)
                 probe.lifecycle(message, early, (701,))
-                index = wait_for_p21_stream(proc, root, env, route, number)
+                index = wait_for_p21_stream(proc, root, env, route, number, trace=trace)
                 item = {"message_id": message, "pulse_stream_index": index,
                         "outcome": "cancelled" if cancel else "completed"}
                 if cancel:
                     # Client-only listening window; synthesis is never gated.
                     time.sleep(P21_PLAY_SECONDS)
-                    if AUDIO_ROUTE.require_stream(env, route, proc.pid) != index:
+                    observer = trace.observe("before_cancel", number) if trace else None
+                    if AUDIO_ROUTE.require_stream(env, route, proc.pid, observe=observer) != index:
                         raise ValueError("P21 playback stream changed or disappeared before cancellation")
                     item.update(probe.cancel(message))
                 else:
@@ -512,11 +547,37 @@ def failure_diagnostics(root):
     return diagnostics
 
 
+def audible_cleanup(env, route, pid, trace, termination_error=None):
+    """Read back both safety properties independently, including failed runs."""
+    evidence = {"private_daemon_terminated": termination_error is None,
+                "private_playback_stream_removed": False,
+                "audio_route_unchanged_at_readback": False}
+    errors = {}
+    if termination_error is not None:
+        errors["termination"] = str(termination_error)[:160] or type(termination_error).__name__
+    try:
+        AUDIO_ROUTE.require_stream_gone(env, pid, observe=trace.observe("after_cleanup"))
+        evidence["private_playback_stream_removed"] = True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        errors["stream"] = str(exc)[:160] or type(exc).__name__
+    try:
+        observed = AUDIO_ROUTE.route_snapshot(env, route["sink_name"])
+        evidence["audio_route_unchanged_at_readback"] = observed == route
+        if observed != route:
+            errors["route"] = "Audio route or sink volume changed during qualification"
+            evidence["observed_route"] = observed
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        errors["route"] = str(exc)[:160] or type(exc).__name__
+    evidence["errors"] = errors
+    return evidence
+
+
 def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False,
-            audio_sink=None):
+            audio_sink=None, expected_audio_route=None):
     audible_test = audio_sink is not None
     INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audible_test)) <= 1,
                       "Select one qualification mode")
+    INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
     policy = INFERENCE.load_policy()
     INFERENCE.require(version("piper-tts") == policy["runtime_version"], "Unreviewed Piper runtime")
@@ -546,6 +607,9 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             if audible_test:
                 pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
                 route = AUDIO_ROUTE.route_snapshot(pulse_env, audio_sink)
+                INFERENCE.require(expected_audio_route is None or route == expected_audio_route,
+                                  "Audio route changed between audible qualification runs")
+                trace = StreamTrace()
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             (root / "config/speechd.conf").write_text(
                 ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test else 'LogLevel 4\n') +
@@ -570,6 +634,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     start_new_session=True)
                 failure = None
                 code = None
+                diagnostics = {}
+                termination_error = None
                 try:
                     modules = DISPATCHER.query(proc, endpoint)
                     INFERENCE.require(modules == [MODULE], "Unexpected effective module set")
@@ -577,7 +643,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
                     if audible_test:
                         dispatcher_version = require_p19_dispatcher(root)
-                        speech = audible_query(proc, endpoint, root, pulse_env, route)
+                        speech = audible_query(proc, endpoint, root, pulse_env, route, trace=trace)
                         evidence = audible_evidence(root)
                     elif async_interruption_test:
                         dispatcher_version = require_p19_dispatcher(root)
@@ -590,17 +656,31 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     else:
                         speech = speak_query(endpoint) if pcm_test else None
                         evidence = pcm_evidence(root) if pcm_test else None
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, INFERENCE.InferenceError) as exc:
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                        INFERENCE.InferenceError, KeyboardInterrupt) as exc:
                     failure, code = exc, proc.poll()
                     diagnostics = failure_diagnostics(root)
                 finally:
-                    DISPATCHER.terminate(proc)
+                    try:
+                        DISPATCHER.terminate(proc)
+                    except (OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+                        termination_error = exc
+                        if failure is None:
+                            failure, code = exc, proc.poll()
+                            diagnostics = failure_diagnostics(root)
+                    if audible_test:
+                        cleanup = audible_cleanup(pulse_env, route, proc.pid, trace, termination_error)
+                        if cleanup["errors"] and failure is None:
+                            failure = ValueError("Audible qualification cleanup/readback failed")
+                            code = proc.poll()
+                            diagnostics = failure_diagnostics(root)
+                        if failure is not None:
+                            diagnostics["expected_audio_route"] = route
+                            diagnostics["private_audio_stream_trace"] = trace.evidence()
+                            diagnostics["audio_cleanup"] = cleanup
                 if failure is not None:
-                    raise DISPATCHER.QualificationError(str(failure), code, diagnostics)
+                    raise DISPATCHER.QualificationError(str(failure) or type(failure).__name__, code, diagnostics)
             if audible_test:
-                AUDIO_ROUTE.require_stream_gone(pulse_env, proc.pid)
-                INFERENCE.require(AUDIO_ROUTE.route_snapshot(pulse_env, audio_sink) == route,
-                                  "Audio route or sink volume changed during qualification")
                 return {"passed": True, "modules": modules, "voices": voices,
                         "model_verified": True, "scope": "private_explicit_pulse_playback_protocol",
                         "speech_requested": True, "audio_target": "explicit_user_pulse_sink",
@@ -609,6 +689,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         "protocol_interruption_tested": True, "private_playback_stream_verified": True,
                         "audio_route_unchanged_at_readback": True,
                         "private_playback_stream_removed": True,
+                        "private_audio_stream_trace": trace.evidence(), "audio_cleanup": cleanup,
                         "operator_audibility_confirmation_required": True,
                         "native_inference_preemption_tested": False, "audible_playback_tested": False,
                         "audible_interruption_tested": False, "activation_authorized": False}
@@ -643,6 +724,60 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
         os.close(fd)
 
 
+def audible_repeat(candidate, sink):
+    """Explicit three independent private daemon/model lifetimes; never retry."""
+    runs = []
+    expected_route = None
+    batch_error = None
+    for number in range(1, P22_RUNS + 1):
+        if number != 1:
+            try:
+                time.sleep(P22_BETWEEN_RUN_SECONDS)
+            except (KeyboardInterrupt, OSError) as exc:
+                batch_error = str(exc) or type(exc).__name__
+                break
+        try:
+            result = qualify(candidate, audio_sink=sink, expected_audio_route=expected_route)
+            if (result.get("passed") is not True
+                    or result.get("scope") != "private_explicit_pulse_playback_protocol"
+                    or result.get("model_verified") is not True
+                    or result.get("private_playback_stream_verified") is not True
+                    or result.get("private_playback_stream_removed") is not True
+                    or result.get("audio_route_unchanged_at_readback") is not True
+                    or result.get("protocol_interruption_tested") is not True
+                    or result.get("controlled_gate") is not False
+                    or result.get("activation_authorized") is not False
+                    or not isinstance(result.get("audio_route"), dict)
+                    or result.get("pcm", {}).get("model_loads") != 1
+                    or result.get("pcm", {}).get("module_requests") != 3
+                    or [r.get("outcome") for r in result.get("speech", {}).get("requests", [])]
+                    != ["completed", "cancelled", "completed"]):
+                raise ValueError("Incomplete audible qualification result")
+            if expected_route is not None and result["audio_route"] != expected_route:
+                raise ValueError("Audio route changed between completed audible qualification runs")
+            expected_route = result["audio_route"]
+            runs.append({"run": number, **result})
+        except DISPATCHER.QualificationError as exc:
+            runs.append({"run": number, "passed": False, "error": str(exc),
+                         "dispatcher_exit_code": exc.exit_code, "diagnostics": exc.diagnostics})
+            break
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                INFERENCE.InferenceError, KeyboardInterrupt) as exc:
+            runs.append({"run": number, "passed": False, "error": str(exc) or type(exc).__name__})
+            break
+    successful = sum(run["passed"] is True for run in runs)
+    output = {"passed": successful == P22_RUNS and batch_error is None,
+              "scope": "private_explicit_pulse_repeatability", "planned_runs": P22_RUNS,
+              "attempted_runs": len(runs), "successful_runs": successful, "runs": runs,
+              "between_run_quiet_seconds": P22_BETWEEN_RUN_SECONDS, "stop_on_first_failure": True,
+              "operator_audibility_confirmation_required": True, "audible_playback_tested": False,
+              "audible_interruption_tested": False, "native_inference_preemption_tested": False,
+              "activation_authorized": False}
+    if batch_error is not None:
+        output["error"] = batch_error
+    return output
+
+
 if __name__ == "__main__":
     import signal
     signal.signal(signal.SIGTERM, DISPATCHER.on_term)
@@ -654,10 +789,18 @@ if __name__ == "__main__":
     mode.add_argument("--async-interruption-test", action="store_true")
     mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
                       help="explicit audible playback on the previously discovered exact default sink")
+    mode.add_argument("--audible-repeat-test", metavar="VERIFIED_SINK",
+                      help="P22: three separate audible runs on the exact default sink; stop on first failure")
     args = parser.parse_args()
     try:
-        print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test,
-                                 args.async_interruption_test, args.audible_test), indent=2))
+        if args.audible_repeat_test is not None:
+            result = audible_repeat(args.candidate, args.audible_repeat_test)
+            print(json.dumps(result, indent=2))
+            if not result["passed"]:
+                sys.exit(1)
+        else:
+            print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test,
+                                     args.async_interruption_test, args.audible_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))
