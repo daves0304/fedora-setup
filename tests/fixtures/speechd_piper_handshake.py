@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
-"""Qualification-only module: handshake and explicit fixed-text null PCM test."""
+"""Qualification-only module: handshake, fixed PCM and controlled interruption."""
 import json
 import importlib.util
 from pathlib import Path
+import select
 import sys
 
 VOICE = "en_GB-cori-medium"
@@ -81,7 +82,53 @@ def emit_pcm(pcm):
         sys.stdout.buffer.flush()
 
 
-def serve(stream, load_voice, engine_factory=None, emit=emit_pcm):
+def wait_for_stop(stream):
+    # The client issues CANCEL SELF only after the first frame is observed.
+    # STOP is asynchronous in 0.12.1; the terminal 703 event is the reply.
+    if not select.select([stream], [], [], 10)[0]:
+        raise ValueError("P19 controlled STOP gate timed out")
+    if read_line(stream) != "STOP":
+        raise ValueError("P19 expected STOP at controlled gate")
+
+
+def p19_speak(engine, emit, stream, number, wait_stop):
+    """Stop the second fixed request after exactly one real PCM frame."""
+    if number not in (1, 2, 3):
+        raise ValueError("unexpected extra P19 synthesis request")
+    stopped = False
+    total = frames = 0
+    print(f"P19_START {number}", file=sys.stderr, flush=True)
+
+    def consume(pcm):
+        nonlocal stopped, total, frames
+        if stopped:
+            raise ValueError("PCM delivered after STOP")
+        if number == 2 and len(pcm) <= MAX_FRAME_BYTES:
+            raise ValueError("P19 requires withheld PCM beyond first frame")
+        for offset in range(0, len(pcm), MAX_FRAME_BYTES):
+            piece = pcm[offset:offset + MAX_FRAME_BYTES]
+            emit(piece)
+            total += len(piece)
+            frames += 1
+            if number == 2:
+                print("P19_READY 2", file=sys.stderr, flush=True)
+                wait_stop(stream)
+                stopped = True
+                print("P19_STOP 2", file=sys.stderr, flush=True)
+                return
+
+    result = engine.synthesize(PCM_TEST_TEXT, consume, lambda: stopped)
+    expected = "cancelled" if number == 2 else "completed"
+    if (result["outcome"] != expected or total <= 0 or frames <= 0
+            or (number == 2 and (not stopped or frames != 1 or result["pcm_bytes"] <= total))
+            or (number != 2 and (stopped or result["pcm_bytes"] != total))):
+        raise ValueError("P19 unexpected synthesis outcome or byte coverage")
+    print(f"P19_RESULT {number} {expected} {total} {frames}", file=sys.stderr, flush=True)
+    reply("703 STOP" if stopped else "702 END")
+
+
+def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
+          interruption_test=False, wait_stop=wait_for_stop):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -89,6 +136,11 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm):
     if voice.config.sample_rate != 22050:
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
+    if interruption_test and engine is None:
+        raise ValueError("P19 requires the persistent engine")
+    number = 0
+    if interruption_test:
+        print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
@@ -124,11 +176,18 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm):
                 return
             reply("200 OK SPEAKING", "701 BEGIN")
             print("QUALIFICATION_TEXT_ACCEPTED", file=sys.stderr, flush=True)
-            result = engine.synthesize(PCM_TEST_TEXT, emit, lambda: False)
-            if result["outcome"] != "completed" or result["pcm_bytes"] <= 0:
-                raise ValueError("qualification synthesis failed")
-            print(f"QUALIFICATION_PCM_BYTES={result['pcm_bytes']}", file=sys.stderr, flush=True)
-            reply("702 END")
+            if interruption_test:
+                number += 1
+                p19_speak(engine, emit, stream, number, wait_stop)
+            else:
+                result = engine.synthesize(PCM_TEST_TEXT, emit, lambda: False)
+                if result["outcome"] != "completed" or result["pcm_bytes"] <= 0:
+                    raise ValueError("qualification synthesis failed")
+                print(f"QUALIFICATION_PCM_BYTES={result['pcm_bytes']}", file=sys.stderr, flush=True)
+                reply("702 END")
+        elif command == "STOP" and interruption_test:
+            # Idle STOP, including daemon shutdown, has no asynchronous event.
+            pass
         elif command == "QUIT":
             reply("210 OK QUIT")
             return
@@ -142,8 +201,11 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm):
 def main():
     try:
         config = json.loads(Path(sys.argv[1]).read_text())
-        if set(config) not in ({"verified_model"}, {"verified_model", "engine"}):
+        if set(config) not in ({"verified_model"}, {"verified_model", "engine"},
+                               {"verified_model", "engine", "interruption_test"}):
             raise ValueError("unexpected qualification configuration")
+        if "interruption_test" in config and config["interruption_test"] is not True:
+            raise ValueError("unexpected interruption qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -157,7 +219,8 @@ def main():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             engine_factory = module.PersistentPiperEngine
-        serve(sys.stdin, lambda: PiperVoice.load(str(model)), engine_factory)
+        serve(sys.stdin, lambda: PiperVoice.load(str(model)), engine_factory,
+              interruption_test=config.get("interruption_test", False))
     except EOFError:
         return 0
     except Exception as exc:
