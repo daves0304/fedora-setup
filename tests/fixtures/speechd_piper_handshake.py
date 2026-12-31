@@ -44,7 +44,12 @@ def read_fixed_message(stream):
         line = read_line(stream)
         if line == ".":
             text = "\n".join(lines)
-            if " ".join(text.split()) != PCM_TEST_TEXT:
+            # Speech Dispatcher 0.12.1 adds a bare <speak> envelope even in text mode.
+            # Recognize only that exact envelope; never parse or synthesize arbitrary SSML.
+            candidate = text
+            if text.startswith("<speak>") and text.endswith("</speak>"):
+                candidate = text[len("<speak>"):-len("</speak>")]
+            if " ".join(candidate.split()) != PCM_TEST_TEXT:
                 print(f"FIXED_TEXT_REFUSED length={len(text)} received={text[:160]!r}",
                       file=sys.stderr, flush=True)
                 return False

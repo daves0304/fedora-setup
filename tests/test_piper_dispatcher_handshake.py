@@ -77,17 +77,27 @@ class HandshakeTests(unittest.TestCase):
                 consume(b"\x01\x00")
                 return {"outcome": "completed", "pcm_bytes": 2}
             return SimpleNamespace(synthesize=synthesize)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            MODULE.serve(io.StringIO("INIT\nAUDIO\naudio_output_method=server\n.\nSET\nrate=0\n.\nSPEAK\nCori qualification\n.\nQUIT\n"),
-                         lambda: voice, factory, emitted.append)
-        self.assertEqual(emitted, [b"\x01\x00"])
-        self.assertIn("701 BEGIN", out.getvalue())
-        self.assertIn("702 END", out.getvalue())
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            MODULE.serve(io.StringIO("INIT\nAUDIO\naudio_output_method=server\n.\nSPEAK\nnot approved\n.\n"),
-                         lambda: voice, factory, emitted.append)
-        self.assertEqual(len(emitted), 1)
+        for text in ("Cori qualification", "<speak>Cori qualification</speak>"):
+            with self.subTest(text=text):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    MODULE.serve(io.StringIO(
+                        "INIT\nAUDIO\naudio_output_method=server\n.\nSET\nrate=0\n.\nSPEAK\n"
+                        + text + "\n.\nQUIT\n"), lambda: voice, factory, emitted.append)
+                self.assertIn("701 BEGIN", out.getvalue())
+                self.assertIn("702 END", out.getvalue())
+        self.assertEqual(emitted, [b"\x01\x00", b"\x01\x00"])
+        for text in ("not approved", "<speak>Cori qualification altered</speak>",
+                     "<speak><mark name='x'/>Cori qualification</speak>"):
+            with self.subTest(text=text):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    MODULE.serve(io.StringIO(
+                        "INIT\nAUDIO\naudio_output_method=server\n.\nSPEAK\n"
+                        + text + "\n.\n"), lambda: voice, factory, emitted.append)
+                self.assertIn("301 ERROR CANT SPEAK", out.getvalue())
+                self.assertNotIn("701 BEGIN", out.getvalue())
+        self.assertEqual(len(emitted), 2)
 
 
 PROBE_SPEC = importlib.util.spec_from_file_location(
@@ -125,6 +135,25 @@ class FixedMessageTests(unittest.TestCase):
             self.assertFalse(MODULE.read_fixed_message(io.StringIO("Cori qualification altered\n.\n")))
         with self.assertRaises(ValueError):
             MODULE.read_fixed_message(io.StringIO("x" * 513 + "\n.\n"))
+
+    def test_fixed_text_accepts_exact_speech_envelope(self):
+        for text in ("<speak>Cori qualification</speak>\n.\n",
+                     "<speak>  Cori\nqualification </speak>\n.\n"):
+            with self.subTest(text=text):
+                self.assertTrue(MODULE.read_fixed_message(io.StringIO(text)))
+
+    def test_fixed_text_rejects_unexpected_markup(self):
+        for text in ("<speak>Cori qualification altered</speak>",
+                     "<speak xml:lang='en-GB'>Cori qualification</speak>",
+                     "<speak><speak>Cori qualification</speak></speak>",
+                     "<speak><mark name='x'/>Cori qualification</speak>",
+                     "<speak>Cori qualification</speak><speak></speak>",
+                     "<speak>Cori qualification", "<SPEAK>Cori qualification</SPEAK>",
+                     "before<speak>Cori qualification</speak>",
+                     "<speak>Cori qualification</speak>after",
+                     "<speak>Cori&#32;qualification</speak>"):
+            with self.subTest(text=text), contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(MODULE.read_fixed_message(io.StringIO(text + "\n.\n")))
 
     def test_failure_log_tails_are_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
