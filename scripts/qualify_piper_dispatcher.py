@@ -38,6 +38,8 @@ P22_INITIAL_LINK_BUDGET = 0.5
 P23_RATES = (0, -100, 100, 0)
 P24_RATES = (0, -100, 100, -100, 100, 0)
 P25_VOLUMES = (100, 0, -50, -100, 100)
+P26_SETTINGS = ((0, 100), (-100, 0), (100, -50), (-100, 0),
+                (100, 100), (0, -100), (0, 100))
 
 
 def load_local(name):
@@ -370,29 +372,57 @@ def async_interruption_query(endpoint, root):
                     "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
 
 
-def async_interruption_evidence(root, audible=False, rate_async=False):
+def async_interruption_evidence(root, audible=False, rate_async=False, combined=False):
+    if rate_async and combined:
+        raise ValueError("select one asynchronous evidence mode")
     module_log, daemon_log = read_p19_logs(root)
-    lines = [line for line in module_log.splitlines() if line.startswith("P20_")]
+    prefixes = ("P20_", "P26_") if combined else ("P20_",)
+    lines = [line for line in module_log.splitlines() if line.startswith(prefixes)]
     rate_lines = [line for line in module_log.splitlines() if line.startswith("P24_")]
     parts = re.split(r"Command sent to output module: \|SPEAK\n\|", daemon_log)
     event_pattern = r"Got audio: eventually (\d+) bytes|Discarding audio still coming from the synth"
-    request_count = len(P24_RATES) if rate_async else (3 if audible else 5)
-    cancel_numbers = (4,) if rate_async else (2, 4)
+    request_count = len(P26_SETTINGS) if combined else len(P24_RATES) if rate_async else (3 if audible else 5)
+    cancel_numbers = (4,) if rate_async or combined else (2, 4)
     if (not lines or lines.pop(0) != "P20_MODEL_LOADED" or len(parts) != request_count + 1
-            or re.search(event_pattern, parts[0]) or "Opening audio failed:" in daemon_log):
+            or re.search(event_pattern, parts[0]) or "Opening audio failed:" in daemon_log
+            or (combined and any(marker in module_log for marker in
+                                ("QUALIFICATION_ERROR", "FIXED_TEXT_REFUSED", "QUALIFICATION_SPEECH_REFUSED")))
+            or (not combined and "P26_" in module_log)):
         raise ValueError("P20 unexpected model, audio or request count")
     evidence = []
     default_scale = None
     for number, part in enumerate(parts[1:], 1):
-        if lines[:2] != [f"P20_START {number}", f"P20_ENTER {number}"]:
-            raise ValueError("P20 unexpected request start")
-        del lines[:2]
+        if combined:
+            rate, volume = P26_SETTINGS[number - 1]
+            multiplier = 2.0 ** (-rate / 100.0)
+            gain = (volume + 100) / 200.0
+            expected_start = [f"P26_SET {number} {rate} {volume}", f"P20_START {number}",
+                              f"P26_START {number} {rate} {volume} {multiplier} {gain}",
+                              f"P20_ENTER {number}"]
+        else:
+            expected_start = [f"P20_START {number}", f"P20_ENTER {number}"]
+        if lines[:len(expected_start)] != expected_start:
+            raise ValueError("P20/P26 unexpected request start or settings")
+        del lines[:len(expected_start)]
         emitted = []
+        peak = energy = 0
         while lines and (match := re.fullmatch(rf"P20_FRAME {number} (\d+)", lines[0])):
             emitted.append(int(match[1]))
             lines.pop(0)
             if not 0 < emitted[-1] <= P19_FRAME_BYTES or emitted[-1] % 2:
                 raise ValueError("P20 invalid PCM frame")
+            if combined:
+                # The amplitude record must immediately follow the exact
+                # frame claim, under the same lock, before STOP can be logged.
+                amp = re.fullmatch(rf"P26_FRAME {number} (\d+) (\d+) (\d+)",
+                                   lines.pop(0) if lines else "")
+                if amp is None or int(amp[1]) != emitted[-1]:
+                    raise ValueError("P26 missing or mismatched claimed PCM amplitude")
+                size, frame_peak, frame_energy = map(int, amp.groups())
+                if not valid_amplitude(size, frame_peak, frame_energy):
+                    raise ValueError("P26 invalid PCM frame amplitude")
+                peak = max(peak, frame_peak)
+                energy += frame_energy
         cancelled = number in cancel_numbers
         # When real playback is slower than synthesis, the engine may finish
         # while the daemon still owns queued/playing audio. In P21 only,
@@ -402,6 +432,18 @@ def async_interruption_evidence(root, audible=False, rate_async=False):
             if not lines or lines.pop(0) != f"P20_STOP {number}":
                 raise ValueError("P20 missing independently processed STOP")
         outcome = "cancelled" if module_cancelled else "completed"
+        if combined:
+            params = re.fullmatch(rf"P26_PARAMS {number} ([0-9.eE+-]+) ([0-9.eE+-]+)",
+                                  lines.pop(0) if lines else "")
+            if params is None:
+                raise ValueError("P26 missing effective synthesis parameters")
+            scale, actual_gain = map(float, params.groups())
+            if not math.isfinite(scale) or scale <= 0 or actual_gain != gain:
+                raise ValueError("P26 invalid effective rate or gain")
+            if default_scale is None:
+                default_scale = scale
+            if not math.isclose(scale, default_scale * multiplier, rel_tol=1e-9):
+                raise ValueError("P26 effective length scale did not follow rate")
         match = re.fullmatch(rf"P20_RESULT {number} {outcome} (\d+) (\d+) (\d+) (\d+|-)",
                              lines.pop(0) if lines else "")
         if (match is None or int(match[1]) != sum(emitted) or int(match[2]) != len(emitted)
@@ -419,7 +461,7 @@ def async_interruption_evidence(root, audible=False, rate_async=False):
             if not cleared or (module_cancelled and
                                (match[4] == "-" or int(match[4]) > P19_TIMEOUT * 1e9)):
                 raise ValueError("P20 incomplete stop or queue clear evidence")
-            if not audible and ((not rate_async and number == 2 and emitted)
+            if not audible and ((not rate_async and not combined and number == 2 and emitted)
                                 or (number == 4 and not decoded)):
                 raise ValueError("P20 cancellation stage was missed")
             if audible:
@@ -431,8 +473,9 @@ def async_interruption_evidence(root, audible=False, rate_async=False):
                             "module is already done, stop speak_queue directly",
                             "we sent STOP too late, now tell the speak queue"))):
                     raise ValueError("P21 missing daemon-side cancellation of completed synthesis")
-        elif (match[4] != "-" or discarded or not decoded or int(match[3]) != sum(emitted)):
-            raise ValueError("P20 incomplete recovery PCM or unexpected discard")
+        elif (match[4] != "-" or discarded or not decoded or int(match[3]) != sum(emitted)
+              or (combined and cleared)):
+            raise ValueError("P20 incomplete recovery PCM or unexpected discard/clear")
         item = {"outcome": outcome, "module_pcm_bytes": sum(emitted),
                          "engine_chunk_bytes": int(match[3]), "module_frames": len(emitted),
                          "dispatcher_decoded_bytes": sum(decoded), "dispatcher_decoded_frames": len(decoded),
@@ -440,7 +483,20 @@ def async_interruption_evidence(root, audible=False, rate_async=False):
                          "queue_clear_logged": cleared,
                          "stop_to_module_terminal_seconds": round(int(match[4]) / 1e9, 6)
                          if module_cancelled else None}
-        if rate_async:
+        if combined:
+            # A cancelled prefix need not contain the normalization maximum.
+            # Still prove nonzero attenuated PCM and no samples above gain.
+            # For completed synthesis (including daemon-side cancellation),
+            # the full native normalized peak must match the selected gain.
+            validate_peak(peak, energy, gain, partial=module_cancelled)
+            item.update(rate=rate, volume=volume, length_scale_multiplier=multiplier,
+                        effective_length_scale=scale, volume_gain=gain,
+                        module_pcm_peak=peak,
+                        module_pcm_rms=round(math.sqrt(energy / (sum(emitted) // 2)), 6),
+                        module_pcm_sum_squares=energy,
+                        dispatcher_decoded_duration_seconds=round(sum(decoded) / (22050 * 2), 6),
+                        module_amplitude_is_cancelled_prefix=module_cancelled)
+        elif rate_async:
             rate = P24_RATES[number - 1]
             multiplier = 2.0 ** (-rate / 100.0)
             if rate_lines[:2] != [f"P24_SET {number} {rate}", f"P24_START {number} {rate} {multiplier}"]:
@@ -464,7 +520,18 @@ def async_interruption_evidence(root, audible=False, rate_async=False):
     if lines or rate_lines:
         raise ValueError("P20 extra module activity after final recovery")
     result = {"model_loads": 1, "module_requests": request_count, "requests": evidence}
-    if rate_async:
+    if combined:
+        default, slow, fast, _, recovery, mute, reset = [r["module_pcm_bytes"] for r in evidence]
+        if not max(fast, recovery) < min(default, mute, reset) <= max(default, mute, reset) < slow:
+            raise ValueError("P26 PCM duration does not demonstrate rate and recovery/reset")
+        normal_peak, half, quarter, _, recovery_peak, muted, reset_peak = [
+            r["module_pcm_peak"] for r in evidence]
+        if not 0 == muted < quarter < half < min(normal_peak, recovery_peak, reset_peak):
+            raise ValueError("P26 PCM peak order and restored unity not demonstrated")
+        result.update(duration_order_verified=True, peak_order_verified=True,
+                      mute_pcm_zero_verified=True, cancelled_gain_bound_verified=True,
+                      amplitude_observation="module_emitted_signed_int16_pcm")
+    elif rate_async:
         default, slow, fast, _, recovery, reset = [r["module_pcm_bytes"] for r in evidence]
         if not max(fast, recovery) < min(default, reset) <= max(default, reset) < slow:
             raise ValueError("P24 PCM duration does not demonstrate rate changes and recovery/reset")
@@ -629,6 +696,26 @@ def volume_query(endpoint, root=None, *, proc=None, env=None, route=None, trace=
             return result
 
 
+def valid_amplitude(size, peak, energy):
+    return (0 < size <= P19_FRAME_BYTES and size % 2 == 0 and 0 <= peak <= 32767
+            and peak ** 2 <= energy <= (size // 2) * peak ** 2)
+
+
+def validate_peak(peak, energy, gain, partial=False):
+    # Piper normalizes each non-silent sentence before gain. Truncation to
+    # int16 allows one quantization count; a partial prefix may not contain
+    # the normalization peak, but may not exceed it.
+    expected = int(32767 * gain)
+    if gain == 0:
+        if peak != 0 or energy != 0:
+            raise ValueError("mute contains nonzero PCM")
+    elif partial:
+        if not 0 < peak <= expected + 1:
+            raise ValueError("cancelled prefix lacks nonzero PCM within selected gain")
+    elif abs(peak - expected) > 1:
+        raise ValueError("normalized PCM peak does not demonstrate selected gain")
+
+
 def volume_evidence(root, audible=False):
     """Native output peak/energy plus independent daemon PCM byte/frame coverage."""
     module_log, daemon_log = read_p19_logs(root)
@@ -652,9 +739,7 @@ def volume_evidence(root, audible=False):
         while lines and (match := re.fullmatch(rf"P25_FRAME {number} (\d+) (\d+) (\d+)", lines[0])):
             size, frame_peak, frame_energy = map(int, match.groups())
             lines.pop(0)
-            if (not 0 < size <= P19_FRAME_BYTES or size % 2
-                    or not 0 <= frame_peak <= 32767
-                    or not frame_peak ** 2 <= frame_energy <= (size // 2) * frame_peak ** 2):
+            if not valid_amplitude(size, frame_peak, frame_energy):
                 raise ValueError("P25 invalid PCM frame or amplitude evidence")
             emitted.append(size)
             peak = max(peak, frame_peak)
@@ -666,14 +751,7 @@ def volume_evidence(root, audible=False):
                 or int(match[1]) != total or int(match[2]) != len(emitted)
                 or decoded != emitted or float(match[3]) != gain):
             raise ValueError("P25 emitted and dispatcher PCM or applied gain evidence differs")
-        # Piper normalizes each non-silent sentence to unity before gain and
-        # truncating to int16. Peak therefore tests gain without comparing
-        # independently stochastic waveforms. Allow one quantization count.
-        if gain == 0:
-            if peak != 0 or energy != 0:
-                raise ValueError("P25 mute contains nonzero PCM")
-        elif abs(peak - int(32767 * gain)) > 1:
-            raise ValueError("P25 normalized PCM peak does not demonstrate selected gain")
+        validate_peak(peak, energy, gain)
         evidence.append({"volume": volume, "volume_gain": gain, "module_pcm_bytes": total,
                          "dispatcher_pcm_bytes": sum(decoded), "dispatcher_frames": len(decoded),
                          "module_pcm_peak": peak, "module_pcm_rms": round(math.sqrt(energy / (total // 2)), 6),
@@ -813,17 +891,21 @@ def require_pulse_backend(root, module_log, daemon_log):
         raise ValueError("P21 PulseAudio backend not confirmed or reported an audio error")
 
 
-def audible_evidence(root, rate_async=False):
+def audible_evidence(root, rate_async=False, combined=False):
     module_log, daemon_log = read_p19_logs(root)
     require_pulse_backend(root, module_log, daemon_log)
-    return async_interruption_evidence(root, audible=True, rate_async=rate_async)
+    return async_interruption_evidence(root, audible=True, rate_async=rate_async, combined=combined)
 
 
-def rate_interruption_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
-    """One warm private worker: rates, slow cancellation, fast recovery, reset."""
+def rate_interruption_query(endpoint, root, *, proc=None, env=None, route=None, trace=None,
+                            combined=False):
+    """One warm private worker: rate or combined settings, cancellation and recovery."""
+    label = "P26" if combined else "P24"
+    sequence = P26_SETTINGS if combined else tuple((rate, None) for rate in P24_RATES)
     audible = proc is not None
-    if audible != (env is not None and route is not None):
-        raise ValueError("P24 inconsistent audio observation context")
+    if (audible and (env is None or route is None)
+            or not audible and any(item is not None for item in (env, route, trace))):
+        raise ValueError(f"{label} inconsistent audio observation context")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(P19_TIMEOUT)
         client.connect(str(endpoint))
@@ -831,17 +913,38 @@ def rate_interruption_query(endpoint, root, *, proc=None, env=None, route=None, 
             probe = InterruptionProbe(client, stream)
             probe.setup()
             requests = []
-            for number, rate in enumerate(P24_RATES, 1):
+
+            def read_setting(name, expected):
+                probe.send(f"GET {name}")
+                if read_frame(stream) != (251, [str(expected)]):
+                    raise ValueError(f"{label} SSIP {name.lower()} readback mismatch")
+
+            for number, (rate, volume) in enumerate(sequence, 1):
                 probe.send(f"SET SELF RATE {rate}")
                 if read_frame(stream) != (203, []):
-                    raise ValueError("P24 SSIP rate setting refused")
-                probe.send("GET RATE")
-                if read_frame(stream) != (251, [str(rate)]):
-                    raise ValueError("P24 SSIP rate readback mismatch")
+                    raise ValueError(f"{label} SSIP rate setting refused")
+                if combined:
+                    probe.send(f"SET SELF VOLUME {volume}")
+                    if read_frame(stream) != (218, []):
+                        raise ValueError("P26 SSIP volume setting refused")
+                # Read both after both mutations to catch coupled/stale state.
+                read_setting("RATE", rate)
+                if combined:
+                    read_setting("VOLUME", volume)
+                    if number == 1:
+                        for name, invalid, code in (("RATE", -101, 410), ("RATE", 101, 409),
+                                                    ("VOLUME", -101, 414), ("VOLUME", 101, 413)):
+                            probe.send(f"SET SELF {name} {invalid}")
+                            if read_frame(stream) != (code, []):
+                                raise ValueError("P26 out-of-range setting not refused")
+                            read_setting("RATE", rate)
+                            read_setting("VOLUME", volume)
                 cancel = number == 4
                 message, early = probe.submit(P20_LONG_TEXT if cancel else PCM_TEST_TEXT)
                 item = {"message_id": message, "rate": rate,
                         "outcome": "cancelled" if cancel else "completed"}
+                if combined:
+                    item["volume"] = volume
                 probe.lifecycle(message, early, (701,) if cancel or audible else (701, 702))
                 if audible:
                     index = wait_for_p21_stream(proc, root, env, route, number, trace=trace)
@@ -850,7 +953,7 @@ def rate_interruption_query(endpoint, root, *, proc=None, env=None, route=None, 
                         time.sleep(P21_PLAY_SECONDS)
                         observer = trace.observe("before_cancel", number) if trace else None
                         if AUDIO_ROUTE.require_stream(env, route, proc.pid, observe=observer) != index:
-                            raise ValueError("P24 playback stream changed or disappeared before cancellation")
+                            raise ValueError(f"{label} playback stream changed or disappeared before cancellation")
                     else:
                         probe.lifecycle(message, [], (702,))
                 elif cancel:
@@ -859,17 +962,23 @@ def rate_interruption_query(endpoint, root, *, proc=None, env=None, route=None, 
                     item["stage"] = "audible_playback" if audible else "after_decoded_pcm"
                     item.update(probe.cancel(message))
                 requests.append(item)
-                if audible and number < len(P24_RATES):
+                if audible and number < len(sequence):
                     time.sleep(P21_LISTEN_SECONDS)
+            if combined:
+                read_setting("RATE", 0)
+                read_setting("VOLUME", 100)
             client.settimeout(P19_QUIET_SECONDS)
             try:
                 stream.peek(1)
             except socket.timeout:
                 pass
             else:
-                raise ValueError("P24 unexpected SSIP data or close after reset")
+                raise ValueError(f"{label} unexpected SSIP data or close after reset")
             result = {"client_id": probe.client_id, "requests": requests,
                       "post_reset_quiet_seconds": P19_QUIET_SECONDS}
+            if combined:
+                result.update(out_of_range_rates_refused=[-101, 101],
+                              out_of_range_volumes_refused=[-101, 101])
             if audible:
                 result.update(cancel_delay_after_stream_observation_seconds=P21_PLAY_SECONDS,
                               listening_gap_seconds=P21_LISTEN_SECONDS)
@@ -916,13 +1025,17 @@ def audible_cleanup(env, route, pid, trace, termination_error=None):
 
 def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False,
             audio_sink=None, expected_audio_route=None, rate_test=False,
-            rate_interruption_test=False, rate_audio_sink=None, volume_test=False, volume_audio_sink=None):
-    audible_test = any(sink is not None for sink in (audio_sink, rate_audio_sink, volume_audio_sink))
+            rate_interruption_test=False, rate_audio_sink=None, volume_test=False, volume_audio_sink=None,
+            combined_test=False, combined_audio_sink=None):
+    audible_test = any(sink is not None for sink in
+                       (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink))
     rate_async = rate_interruption_test or rate_audio_sink is not None
     volume_mode = volume_test or volume_audio_sink is not None
+    combined_mode = combined_test or combined_audio_sink is not None
     INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audio_sink is not None,
                            rate_test, rate_interruption_test, rate_audio_sink is not None,
-                           volume_test, volume_audio_sink is not None)) <= 1,
+                           volume_test, volume_audio_sink is not None, combined_test,
+                           combined_audio_sink is not None)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
@@ -941,13 +1054,15 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             module.chmod(0o700)
             config = root / "config/modules/qualification-piper.json"
             settings = {"verified_model": str(root / "model" / (INFERENCE.VOICE + ".onnx"))}
-            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode:
+            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode:
                 engine = root / "piper_engine.py"
                 shutil.copyfile(ROOT / "roles/fedora_accessibility_speech/files/piper_engine.py", engine)
                 settings["engine"] = str(engine)
             if interruption_test:
                 settings["interruption_test"] = True
-            if volume_mode:
+            if combined_mode:
+                settings["combined_test"] = True
+            elif volume_mode:
                 settings["volume_test"] = True
             elif rate_async:
                 settings["async_rate_test"] = True
@@ -960,6 +1075,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             if audible_test:
                 pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
                 route = AUDIO_ROUTE.route_snapshot(pulse_env,
+                                                   combined_audio_sink if combined_mode else
                                                    volume_audio_sink if volume_mode else
                                                    rate_audio_sink if rate_async else audio_sink)
                 INFERENCE.require(expected_audio_route is None or route == expected_audio_route,
@@ -967,7 +1083,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 trace = StreamTrace()
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             (root / "config/speechd.conf").write_text(
-                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode else 'LogLevel 4\n') +
+                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode else 'LogLevel 4\n') +
                 audio_config +
                 'AddModule "qualification-piper" "qualification_piper" "qualification-piper.json"\n'
                 'DefaultModule qualification-piper\n', encoding="ascii")
@@ -998,7 +1114,11 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
                     if audible_test:
                         dispatcher_version = require_p19_dispatcher(root)
-                        if volume_mode:
+                        if combined_mode:
+                            speech = rate_interruption_query(endpoint, root, proc=proc, env=pulse_env,
+                                                             route=route, trace=trace, combined=True)
+                            evidence = audible_evidence(root, combined=True)
+                        elif volume_mode:
                             speech = volume_query(endpoint, root, proc=proc,
                                                   env=pulse_env, route=route, trace=trace)
                             evidence = volume_evidence(root, audible=True)
@@ -1009,6 +1129,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         else:
                             speech = audible_query(proc, endpoint, root, pulse_env, route, trace=trace)
                             evidence = audible_evidence(root)
+                    elif combined_mode:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = rate_interruption_query(endpoint, root, combined=True)
+                        evidence = async_interruption_evidence(root, combined=True)
                     elif volume_mode:
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = volume_query(endpoint)
@@ -1056,6 +1180,29 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                             diagnostics["audio_cleanup"] = cleanup
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure) or type(failure).__name__, code, diagnostics)
+            if combined_mode:
+                result = {"passed": True, "modules": modules, "voices": voices,
+                          "model_verified": True,
+                          "scope": ("private_explicit_pulse_combined_interruption" if audible_test
+                                    else "private_alsa_null_combined_interruption"),
+                          "speech_requested": True,
+                          "audio_target": "explicit_user_pulse_sink" if audible_test else "private_alsa_null",
+                          "dispatcher_version": dispatcher_version, "speech": speech, "pcm": evidence,
+                          "controlled_gate": False, "protocol_interruption_tested": True,
+                          "speech_rate_protocol_tested": True, "speech_volume_protocol_tested": True,
+                          "rate_specific_interruption_tested": True,
+                          "volume_specific_interruption_tested": True,
+                          "combined_rate_volume_interruption_tested": True,
+                          "rate_mapping": "2**(-rate/100)", "volume_mapping": "(volume+100)/200",
+                          "native_inference_preemption_tested": False,
+                          "audible_playback_tested": False, "audible_interruption_tested": False,
+                          "activation_authorized": False}
+                if audible_test:
+                    result.update(audio_route=route, private_playback_stream_verified=True,
+                                  audio_route_unchanged_at_readback=True, private_playback_stream_removed=True,
+                                  private_audio_stream_trace=trace.evidence(), audio_cleanup=cleanup,
+                                  operator_audibility_confirmation_required=True)
+                return result
             if volume_mode:
                 result = {"passed": True, "modules": modules, "voices": voices,
                           "model_verified": True,
@@ -1213,6 +1360,10 @@ if __name__ == "__main__":
                       help="P25: isolated native speech gain, mute and reset via ALSA null")
     mode.add_argument("--volume-audible-test", metavar="VERIFIED_SINK",
                       help="P25: explicit audible volume comparison on exact default sink")
+    mode.add_argument("--combined-interruption-test", action="store_true",
+                      help="P26: combined rate/gain, interruption, recovery and mute via ALSA null")
+    mode.add_argument("--combined-audible-test", metavar="VERIFIED_SINK",
+                      help="P26: explicit audible combined controls on exact default sink")
     mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
                       help="explicit audible playback on the previously discovered exact default sink")
     mode.add_argument("--audible-repeat-test", metavar="VERIFIED_SINK",
@@ -1229,7 +1380,9 @@ if __name__ == "__main__":
                                      args.async_interruption_test, args.audible_test,
                                      rate_test=args.rate_test, rate_interruption_test=args.rate_interruption_test,
                                      rate_audio_sink=args.rate_audible_test, volume_test=args.volume_test,
-                                     volume_audio_sink=args.volume_audible_test), indent=2))
+                                     volume_audio_sink=args.volume_audible_test,
+                                     combined_test=args.combined_interruption_test,
+                                     combined_audio_sink=args.combined_audible_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))

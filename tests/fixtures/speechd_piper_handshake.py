@@ -23,6 +23,8 @@ MAX_FRAME_BYTES = 10000
 P23_RATES = (0, -100, 100, 0)
 P24_RATES = (0, -100, 100, -100, 100, 0)
 P25_VOLUMES = (100, 0, -50, -100, 100)
+P26_SETTINGS = ((0, 100), (-100, 0), (100, -50), (-100, 0),
+                (100, 100), (0, -100), (0, 100))
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -190,15 +192,35 @@ def p23_speak(engine, emit, number, rate):
     reply("702 END")
 
 
-def p25_volume(settings):
+def volume_value(settings):
     raw = settings.get("volume")
-    if (set(settings) - P23_SET_KEYS or settings.get("rate") != "0"
+    if (set(settings) - P23_SET_KEYS
             or not isinstance(raw, str) or not re.fullmatch(r"-?[0-9]{1,3}", raw)):
-        raise ValueError("P25 missing or malformed volume or nondefault rate")
+        raise ValueError("missing or malformed volume setting")
     volume = int(raw)
     if str(volume) != raw or not -100 <= volume <= 100:
-        raise ValueError("P25 invalid volume setting")
+        raise ValueError("invalid volume setting")
     return volume
+
+
+def p25_volume(settings):
+    if settings.get("rate") != "0":
+        raise ValueError("P25 nondefault or missing rate")
+    return volume_value(settings)
+
+
+def p26_settings(settings):
+    return p23_rate(settings), volume_value(settings)
+
+
+def pcm_stats(piece):
+    if not piece or len(piece) % 2:
+        raise ValueError("invalid PCM frame")
+    peak = energy = 0
+    for (sample,) in struct.iter_unpack("<h", piece):
+        peak = max(peak, abs(sample))
+        energy += sample * sample
+    return peak, energy
 
 
 def p25_speak(engine, emit, number, volume):
@@ -211,12 +233,7 @@ def p25_speak(engine, emit, number, volume):
         nonlocal total, frames
         for offset in range(0, len(pcm), MAX_FRAME_BYTES):
             piece = pcm[offset:offset + MAX_FRAME_BYTES]
-            if not piece or len(piece) % 2:
-                raise ValueError("P25 invalid PCM frame")
-            peak = energy = 0
-            for (sample,) in struct.iter_unpack("<h", piece):
-                peak = max(peak, abs(sample))
-                energy += sample * sample
+            peak, energy = pcm_stats(piece)
             emit(piece)
             total += len(piece)
             frames += 1
@@ -235,7 +252,7 @@ def p25_speak(engine, emit, number, volume):
 class AsyncQualification:
     """Independent command reader, single PCM writer, no test gate."""
 
-    def __init__(self, engine, emit, fatal=os._exit, rate_mode=False):
+    def __init__(self, engine, emit, fatal=os._exit, rate_mode=False, combined_mode=False):
         self.engine = engine
         self.emit = emit
         self.fatal = fatal
@@ -243,7 +260,10 @@ class AsyncQualification:
         self.active = None
         self.worker = None
         self.number = 0
+        if rate_mode and combined_mode:
+            raise ValueError("select one asynchronous qualification mode")
         self.rate_mode = rate_mode
+        self.combined_mode = combined_mode
         self.log("P20_MODEL_LOADED")
 
     @staticmethod
@@ -251,6 +271,10 @@ class AsyncQualification:
         print(message, file=sys.stderr, flush=True)
 
     def expected_text(self):
+        if self.combined_mode:
+            if self.number >= len(P26_SETTINGS):
+                raise ValueError("unexpected extra P26 request")
+            return P20_LONG_TEXT if self.number == 3 else PCM_TEST_TEXT
         if self.rate_mode:
             if self.number >= len(P24_RATES):
                 raise ValueError("unexpected extra P24 request")
@@ -259,24 +283,29 @@ class AsyncQualification:
             raise ValueError("unexpected extra P20 request")
         return P20_LONG_TEXT if self.number in (1, 3) else PCM_TEST_TEXT
 
-    def start(self, text, rate=None):
+    def start(self, text, rate=None, volume=None):
         with self.lock:
             if self.active is not None or text != self.expected_text():
                 raise ValueError("unexpected P20 synthesis request")
-            if self.rate_mode:
-                if type(rate) is not int or rate != P24_RATES[self.number]:
+            if self.combined_mode:
+                if (type(rate) is not int or type(volume) is not int
+                        or (rate, volume) != P26_SETTINGS[self.number]):
+                    raise ValueError("P26 missing or unexpected per-request settings")
+            elif self.rate_mode:
+                if type(rate) is not int or rate != P24_RATES[self.number] or volume is not None:
                     raise ValueError("P24 missing or unexpected per-request rate")
-            elif rate is not None:
-                raise ValueError("unexpected rate outside P24")
+            elif rate is not None or volume is not None:
+                raise ValueError("unexpected rate outside P24/P26 or volume outside P26")
             self.number += 1
             number = self.number
             cancel = threading.Event()
             self.active = cancel
             self.stop_ns = None
             reply("200 OK SPEAKING", "701 BEGIN")
-            # Capture the validated rate in the worker's immutable arguments;
-            # the command reader never changes settings of an active request.
-            self.worker = threading.Thread(target=self.run, args=(number, text, cancel, rate), daemon=True)
+            # Capture validated settings in immutable arguments; the command
+            # reader never changes settings of an active request.
+            self.worker = threading.Thread(target=self.run,
+                                           args=(number, text, cancel, rate, volume), daemon=True)
             self.worker.start()
 
     def stop(self):
@@ -298,7 +327,7 @@ class AsyncQualification:
             if self.worker.is_alive():
                 raise ValueError("P20 worker did not exit")
 
-    def run(self, number, text, cancel, rate=None):
+    def run(self, number, text, cancel, rate=None, volume=None):
         total = frames = 0
         entered = False
 
@@ -313,19 +342,31 @@ class AsyncQualification:
             nonlocal total, frames
             for offset in range(0, len(pcm), MAX_FRAME_BYTES):
                 piece = pcm[offset:offset + MAX_FRAME_BYTES]
+                # Calculate optional metrics outside the lock; STOP can still
+                # arrive before the frame claim, in which case nothing is sent.
+                if self.combined_mode:
+                    peak, energy = pcm_stats(piece)
                 # Claim a frame before STOP can be recorded. Release the
                 # lock before I/O; at most this one claimed frame is in flight.
                 with self.lock:
                     if cancel.is_set():
                         return
                     self.log(f"P20_FRAME {number} {len(piece)}")
+                    if self.combined_mode:
+                        self.log(f"P26_FRAME {number} {len(piece)} {peak} {energy}")
                 self.emit(piece)
                 total += len(piece)
                 frames += 1
 
         try:
             self.log(f"P20_START {number}")
-            if self.rate_mode:
+            if self.combined_mode:
+                multiplier = 2.0 ** (-rate / 100.0)
+                gain = (volume + 100) / 200.0
+                self.log(f"P26_START {number} {rate} {volume} {multiplier} {gain}")
+                result = self.engine.synthesize(text, consume, cancelled,
+                                                length_scale_multiplier=multiplier, volume_gain=gain)
+            elif self.rate_mode:
                 multiplier = 2.0 ** (-rate / 100.0)
                 self.log(f"P24_START {number} {rate} {multiplier}")
                 result = self.engine.synthesize(text, consume, cancelled,
@@ -339,7 +380,9 @@ class AsyncQualification:
                         or (not stopped and (total <= 0 or result["pcm_bytes"] != total))):
                     raise ValueError("P20 synthesis outcome or coverage mismatch")
                 latency = str(time.monotonic_ns() - self.stop_ns) if stopped else "-"
-                if self.rate_mode:
+                if self.combined_mode:
+                    self.log(f"P26_PARAMS {number} {result['length_scale']} {result['volume_gain']}")
+                elif self.rate_mode:
                     self.log(f"P24_SCALE {number} {result['length_scale']}")
                 self.log(f"P20_RESULT {number} {outcome} {total} {frames} "
                          f"{result['pcm_bytes']} {latency}")
@@ -355,7 +398,7 @@ class AsyncQualification:
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
-          rate_test=False, async_rate_test=False, volume_test=False):
+          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -363,12 +406,15 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     if voice.config.sample_rate != 22050:
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
-    if (interruption_test or async_interruption_test or rate_test or async_rate_test or volume_test) and engine is None:
+    modes = (interruption_test, async_interruption_test, rate_test, async_rate_test,
+             volume_test, combined_test)
+    if any(modes) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
-    if sum((interruption_test, async_interruption_test, rate_test, async_rate_test, volume_test)) > 1:
+    if sum(modes) > 1:
         raise ValueError("select one qualification mode")
-    async_speech = (AsyncQualification(engine, emit, rate_mode=async_rate_test)
-                    if async_interruption_test or async_rate_test else None)
+    async_speech = (AsyncQualification(engine, emit, rate_mode=async_rate_test,
+                                       combined_mode=combined_test)
+                    if async_interruption_test or async_rate_test or combined_test else None)
     number = 0
     if interruption_test:
         print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
@@ -378,6 +424,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         print("P25_MODEL_LOADED", file=sys.stderr, flush=True)
     pending_volume = None
     pending_rate = None
+    pending_combined = None
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
@@ -406,7 +453,14 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             settings = parameters(stream)
-            if volume_test:
+            if combined_test:
+                pair = p26_settings(settings)
+                n = async_speech.number
+                if n >= len(P26_SETTINGS) or pending_combined is not None or pair != P26_SETTINGS[n]:
+                    raise ValueError("P26 unexpected or duplicate per-request settings")
+                pending_combined = pair
+                print(f"P26_SET {n + 1} {pair[0]} {pair[1]}", file=sys.stderr, flush=True)
+            elif volume_test:
                 volume = p25_volume(settings)
                 if (number >= len(P25_VOLUMES) or pending_volume is not None
                         or volume != P25_VOLUMES[number]):
@@ -432,7 +486,12 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
                 reply("301 ERROR CANT SPEAK")
                 return
             if async_speech:
-                if async_rate_test:
+                if combined_test:
+                    if pending_combined is None:
+                        raise ValueError("P26 speech without fresh combined setting")
+                    (rate, volume), pending_combined = pending_combined, None
+                    async_speech.start(expected, rate=rate, volume=volume)
+                elif async_rate_test:
                     if pending_rate is None:
                         raise ValueError("P24 speech without fresh rate setting")
                     rate, pending_rate = pending_rate, None
@@ -488,7 +547,8 @@ def main():
                                {"verified_model", "engine", "async_interruption_test"},
                                {"verified_model", "engine", "rate_test"},
                                {"verified_model", "engine", "async_rate_test"},
-                               {"verified_model", "engine", "volume_test"}):
+                               {"verified_model", "engine", "volume_test"},
+                               {"verified_model", "engine", "combined_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -500,6 +560,8 @@ def main():
             raise ValueError("unexpected asynchronous rate qualification selector")
         if "volume_test" in config and config["volume_test"] is not True:
             raise ValueError("unexpected volume qualification selector")
+        if "combined_test" in config and config["combined_test"] is not True:
+            raise ValueError("unexpected combined qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -518,7 +580,8 @@ def main():
               async_interruption_test=config.get("async_interruption_test", False),
               rate_test=config.get("rate_test", False),
               async_rate_test=config.get("async_rate_test", False),
-              volume_test=config.get("volume_test", False))
+              volume_test=config.get("volume_test", False),
+              combined_test=config.get("combined_test", False))
     except EOFError:
         return 0
     except Exception as exc:
