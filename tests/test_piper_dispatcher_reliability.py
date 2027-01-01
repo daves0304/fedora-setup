@@ -17,6 +17,7 @@ from test_piper_dispatcher_interruption import daemon_group
 EXPECTED_ROUTE = {"sink_name": SINK, "sink_index": 42, "sink_muted": False,
                   "sink_volume_raw": {"front-left": 32768, "front-right": 32768}}
 PENDING = {**STREAM, "sink": ROUTE.INVALID_PULSE_INDEX, "volume": {"mono": {"value": 0}}}
+PENDING_POSITIVE = {**PENDING, "volume": {"mono": {"value": ROUTE.MAX_VOLUME}}}
 
 
 class StreamDiagnosticTests(unittest.TestCase):
@@ -131,9 +132,12 @@ class InitialLinkageTests(unittest.TestCase):
             return ROUTE.require_stream(ENV, EXPECTED_ROUTE, 1234, allow_initial_pending=allow)
 
     def test_only_exact_pending_signature_and_only_explicit_opt_in(self):
-        with self.assertRaisesRegex(ValueError, "unexpected sink"):
-            self.read([PENDING])  # Includes the strict pre-cancel check.
-        self.assertEqual(self.read([PENDING], allow=True), ROUTE.PendingPlaybackLink(8))
+        for raw in (0, 1, 32768, ROUTE.MAX_VOLUME):
+            pending = {**PENDING, "volume": {"mono": {"value": raw}}}
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(ValueError, "unexpected sink"):
+                    self.read([pending])  # Includes the strict pre-cancel check.
+                self.assertEqual(self.read([pending], allow=True), ROUTE.PendingPlaybackLink(8))
         for change in ({"sink": 43}, {"sink": -1}, {"sink": "4294967295"},
                        {"mute": True}, {"mute": 0}, {"mute": None},
                        {"corked": True}, {"corked": 0}, {"corked": None},
@@ -141,7 +145,10 @@ class InitialLinkageTests(unittest.TestCase):
                        {"sample_specification": "s16le 1ch 44100Hz"},
                        {"sample_specification": None}, {"volume": None},
                        {"volume": {"mono": {"value": False}}},
-                       {"volume": {"mono": {"value": 1}}},
+                       {"volume": {"mono": {"value": -1}}},
+                       {"volume": {"mono": {"value": 1.0}}},
+                       {"volume": {"mono": {"value": "1"}}},
+                       {"volume": {"mono": {}}},
                        {"volume": {"mono": {"value": 65537}}},
                        {"volume": {"front-left": {"value": 0}}},
                        {"volume": {"mono": {"value": 0}, "front-left": {"value": 0}}}):
@@ -226,6 +233,37 @@ class InitialLinkageTests(unittest.TestCase):
             self.assertEqual(evidence["records"][0]["samples"], 2)
             self.assertAlmostEqual(evidence["records"][1]["first_seconds"], 0.04)
 
+    def test_positive_pending_to_verified_returns_on_first_valid_readback(self):
+        with self.clocked([[PENDING_POSITIVE], [STREAM]]) as (run, clock, trace):
+            self.assertEqual(run(), 8)
+            self.assertAlmostEqual(clock.now, 0.02)
+            self.assertEqual(clock.sleeps, [0.02])
+            records = trace.evidence()["records"]
+            self.assertEqual([r["observation"]["streams"][0]["sink_index"] for r in records],
+                             [ROUTE.INVALID_PULSE_INDEX, 42])
+            self.assertTrue(all(r["observation"]["streams"][0]["volume"]["max_raw"] == ROUTE.MAX_VOLUME
+                                for r in records))
+
+    def test_zero_then_positive_pending_still_requires_valid_link(self):
+        with self.clocked([[PENDING], [PENDING_POSITIVE], [STREAM]]) as (run, clock, trace):
+            self.assertEqual(run(), 8)
+            self.assertAlmostEqual(clock.now, 0.04)
+            records = trace.evidence()["records"]
+            self.assertEqual([r["observation"]["streams"][0]["sink_index"] for r in records],
+                             [ROUTE.INVALID_PULSE_INDEX, ROUTE.INVALID_PULSE_INDEX, 42])
+            self.assertEqual([r["observation"]["streams"][0]["volume"]["max_raw"] for r in records],
+                             [0, ROUTE.MAX_VOLUME, ROUTE.MAX_VOLUME])
+
+    def test_changing_pending_volume_cannot_renew_budget(self):
+        with self.clocked([[PENDING_POSITIVE], [PENDING]] * 15) as (run, clock, trace):
+            with self.assertRaisesRegex(ValueError, "did not resolve"):
+                run()
+            self.assertAlmostEqual(clock.now, 0.5)
+            self.assertTrue(all(start + timeout <= 0.500001
+                                for start, timeout in clock.calls[1:]))
+            self.assertFalse(any(r["observation"]["streams"][0]["sink_index"] == 42
+                                 for r in trace.evidence()["records"]))
+
     def test_valid_first_observation_no_wait(self):
         with self.clocked([[STREAM]]) as (run, clock, trace):
             self.assertEqual(run(), 8)
@@ -268,6 +306,9 @@ class InitialLinkageTests(unittest.TestCase):
                              ([{**PENDING, "index": 9}], "identity changed"),
                              ([{**STREAM, "index": 9}], "disappeared or changed"),
                              ([{**STREAM, "corked": True}], "disappeared or changed"),
+                             ([{**PENDING_POSITIVE, "mute": True}], "unexpected sink"),
+                             ([{**PENDING_POSITIVE, "volume": {"mono": {"value": 65537}}}],
+                              "unexpected sink"),
                              ([], "disappeared or changed"),
                              ([PENDING, STREAM], "Ambiguous")):
             with self.subTest(items=items), self.clocked([[PENDING], items]) as (run, clock, trace):
@@ -278,11 +319,13 @@ class InitialLinkageTests(unittest.TestCase):
 
     def test_no_pending_grace_after_first_verified_request(self):
         for number in (2, 3):
-            with self.subTest(number=number), self.clocked([[PENDING]], number) as (run, clock, trace):
-                with self.assertRaisesRegex(ValueError, "unexpected sink"):
-                    run()
-                self.assertEqual(clock.sleeps, [])
-                self.assertEqual(len(clock.calls), 1)
+            for pending in (PENDING, PENDING_POSITIVE):
+                with self.subTest(number=number, pending=pending), \
+                        self.clocked([[pending]], number) as (run, clock, trace):
+                    with self.assertRaisesRegex(ValueError, "unexpected sink"):
+                        run()
+                    self.assertEqual(clock.sleeps, [])
+                    self.assertEqual(len(clock.calls), 1)
 
 
 class CleanupTests(unittest.TestCase):

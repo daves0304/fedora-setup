@@ -180,7 +180,11 @@ class PendingPlaybackLink(NamedTuple):
 
 
 def initial_pending_link(item):
-    """Only the exact unlinked, zero-volume opening signature observed in P22."""
+    """Only the observed initial invalid-link signature with safe mono volume.
+
+    PipeWire reports peer linkage and stream volume independently. A valid
+    volume (zero or positive) does not establish an output link.
+    """
     volume = item.get("volume")
     return (type(item.get("sink")) is int and item["sink"] == INVALID_PULSE_INDEX
             and type(item.get("index")) is int and 0 <= item["index"] < INVALID_PULSE_INDEX
@@ -188,7 +192,8 @@ def initial_pending_link(item):
             and item.get("sample_specification") == "s16le 1ch 22050Hz"
             and isinstance(volume, dict) and set(volume) == {"mono"}
             and isinstance(volume["mono"], dict)
-            and type(volume["mono"].get("value")) is int and volume["mono"]["value"] == 0)
+            and type(volume["mono"].get("value")) is int
+            and 0 <= volume["mono"]["value"] <= MAX_VOLUME)
 
 
 def require_stream(env, route, pid, observe=None, *, allow_initial_pending=False, timeout=3):
