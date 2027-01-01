@@ -59,6 +59,24 @@ P27_COMPARE_CASES = tuple((group[0], repeat, *group[1:]) for group in P27_COMPAR
                           for repeat in range(1, P27_COMPARE_REPEATS + 1)) + (
                               ("recovery", 1, *P27_EVENTS[-1]),)
 P27_COMPARE_EVENTS = tuple(case[2:] for case in P27_COMPARE_CASES)
+P27_LETTER_GROUPS = (("literal", "CHAR", "a", "A"),
+                     ("explicit_letter", "CHAR", "a", "letter A"),
+                     ("alpha_context", "CHAR", "a", "A as in alpha"))
+P27_LETTER_CASES = tuple((group[0], repeat, *group[1:]) for group in P27_LETTER_GROUPS
+                         for repeat in range(1, P27_COMPARE_REPEATS + 1)) + (
+                             ("recovery", 1, *P27_EVENTS[-1]),)
+P27_LETTER_EVENTS = tuple(case[2:] for case in P27_LETTER_CASES)
+
+
+def echo_scenario(comparison, standalone_comparison):
+    """Select one fixed, independent qualification sequence; no arbitrary text."""
+    if comparison and standalone_comparison:
+        raise ValueError("Select one pronunciation comparison")
+    if standalone_comparison:
+        return P27_LETTER_EVENTS, P27_LETTER_CASES, "P27_LETTER_MODEL_LOADED"
+    if comparison:
+        return P27_COMPARE_EVENTS, P27_COMPARE_CASES, "P27_COMPARE_MODEL_LOADED"
+    return P27_EVENTS, (), "P27_MODEL_LOADED"
 
 
 def load_local(name):
@@ -805,9 +823,10 @@ def volume_evidence(root, audible=False):
             "amplitude_observation": "module_emitted_signed_int16_pcm"}
 
 
-def echo_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, comparison=False):
+def echo_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, comparison=False,
+               standalone_comparison=False):
     """One warm model; exact ordered SSIP character/key requests, then text."""
-    events = P27_COMPARE_EVENTS if comparison else P27_EVENTS
+    events, cases, _ = echo_scenario(comparison, standalone_comparison)
     audible = proc is not None
     if (audible and (env is None or route is None)
             or not audible and any(item is not None for item in (env, route, trace))):
@@ -839,9 +858,9 @@ def echo_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, c
                                   else probe.submit_echo(command, token))
                 item = {"message_id": message, "command": command, "input": token,
                         "expected_spoken_text": text, "outcome": "completed"}
-                if comparison:
-                    item.update(candidate=P27_COMPARE_CASES[number-1][0],
-                                repetition=P27_COMPARE_CASES[number-1][1])
+                if cases:
+                    item.update(candidate=cases[number-1][0],
+                                repetition=cases[number-1][1])
                 probe.lifecycle(message, early, (701,) if audible else (701, 702))
                 if audible:
                     item["pulse_stream_index"] = wait_for_p21_stream(
@@ -850,7 +869,7 @@ def echo_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, c
                 item["request_to_terminal_observation_seconds"] = round(time.monotonic() - started, 6)
                 requests.append(item)
                 if audible and number < len(events):
-                    group_boundary = comparison and P27_COMPARE_CASES[number-1][0] != P27_COMPARE_CASES[number][0]
+                    group_boundary = cases and cases[number-1][0] != cases[number][0]
                     time.sleep(P27_COMPARE_GROUP_GAP if group_boundary else P21_LISTEN_SECONDS)
             read_defaults()
             client.settimeout(P19_QUIET_SECONDS)
@@ -863,24 +882,23 @@ def echo_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, c
             result = {"client_id": probe.client_id, "requests": requests, "rate": 0,
                       "volume": 100, "language": "en-gb",
                       "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
-            if comparison:
+            if cases:
                 result["planned_repetitions_per_candidate"] = P27_COMPARE_REPEATS
             if audible:
                 result["listening_gap_seconds"] = P21_LISTEN_SECONDS
-                if comparison:
+                if cases:
                     result["between_candidate_groups_seconds"] = P27_COMPARE_GROUP_GAP
             return result
 
 
-def echo_evidence(root, audible=False, comparison=False):
+def echo_evidence(root, audible=False, comparison=False, standalone_comparison=False):
     """Exact command, fixed mapping, native PCM and diagnostic timing evidence."""
     module_log, daemon_log = read_p19_logs(root)
     if audible:
         require_pulse_backend(root, module_log, daemon_log)
     lines = [line for line in module_log.splitlines() if line.startswith("P27_")]
-    events = P27_COMPARE_EVENTS if comparison else P27_EVENTS
+    events, cases, marker = echo_scenario(comparison, standalone_comparison)
     groups = dispatcher_echo_groups(daemon_log)
-    marker = "P27_COMPARE_MODEL_LOADED" if comparison else "P27_MODEL_LOADED"
     if (not lines or lines.pop(0) != marker
             or [command for command, _ in groups] != [event[0] for event in events]
             or any(marker in daemon_log for marker in
@@ -920,9 +938,9 @@ def echo_evidence(root, audible=False, comparison=False):
                 "dispatcher_frames": len(decoded), "module_pcm_peak": peak,
                 "module_pcm_rms": round(math.sqrt(energy / (total // 2)), 6),
                 "native_first_chunk_seconds": first, "native_elapsed_seconds": elapsed}
-        if comparison:
-            item.update(candidate=P27_COMPARE_CASES[number-1][0],
-                        repetition=P27_COMPARE_CASES[number-1][1])
+        if cases:
+            item.update(candidate=cases[number-1][0],
+                        repetition=cases[number-1][1])
         evidence.append(item)
     if lines:
         raise ValueError("P27 extra module activity after recovery")
@@ -1194,20 +1212,26 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             audio_sink=None, expected_audio_route=None, rate_test=False,
             rate_interruption_test=False, rate_audio_sink=None, volume_test=False, volume_audio_sink=None,
             combined_test=False, combined_audio_sink=None, echo_test=False, echo_audio_sink=None,
-            echo_compare_test=False, echo_compare_audio_sink=None):
+            echo_compare_test=False, echo_compare_audio_sink=None,
+            standalone_compare_test=False, standalone_compare_audio_sink=None):
     audible_test = any(sink is not None for sink in
                        (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink,
-                        echo_audio_sink, echo_compare_audio_sink))
+                        echo_audio_sink, echo_compare_audio_sink, standalone_compare_audio_sink))
     rate_async = rate_interruption_test or rate_audio_sink is not None
     volume_mode = volume_test or volume_audio_sink is not None
     combined_mode = combined_test or combined_audio_sink is not None
     echo_comparison = echo_compare_test or echo_compare_audio_sink is not None
-    echo_mode = echo_test or echo_audio_sink is not None or echo_comparison
+    standalone_comparison = standalone_compare_test or standalone_compare_audio_sink is not None
+    comparison_mode = echo_comparison or standalone_comparison
+    comparison_options = ({"standalone_comparison": True} if standalone_comparison else
+                          {"comparison": True} if echo_comparison else {})
+    echo_mode = echo_test or echo_audio_sink is not None or comparison_mode
     INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audio_sink is not None,
                            rate_test, rate_interruption_test, rate_audio_sink is not None,
                            volume_test, volume_audio_sink is not None, combined_test,
                            combined_audio_sink is not None, echo_test, echo_audio_sink is not None,
-                           echo_compare_test, echo_compare_audio_sink is not None)) <= 1,
+                           echo_compare_test, echo_compare_audio_sink is not None,
+                           standalone_compare_test, standalone_compare_audio_sink is not None)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
@@ -1232,7 +1256,9 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 settings["engine"] = str(engine)
             if interruption_test:
                 settings["interruption_test"] = True
-            if echo_comparison:
+            if standalone_comparison:
+                settings["standalone_compare_test"] = True
+            elif echo_comparison:
                 settings["echo_compare_test"] = True
             elif echo_mode:
                 settings["echo_test"] = True
@@ -1251,6 +1277,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             if audible_test:
                 pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
                 route = AUDIO_ROUTE.route_snapshot(pulse_env,
+                                                   standalone_compare_audio_sink if standalone_comparison else
                                                    echo_compare_audio_sink if echo_comparison else
                                                    echo_audio_sink if echo_mode else
                                                    combined_audio_sink if combined_mode else
@@ -1295,10 +1322,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
                     if audible_test:
                         dispatcher_version = require_p19_dispatcher(root)
-                        if echo_comparison:
+                        if comparison_mode:
                             speech = echo_query(endpoint, root, proc=proc, env=pulse_env, route=route,
-                                                trace=trace, comparison=True)
-                            evidence = echo_evidence(root, audible=True, comparison=True)
+                                                trace=trace, **comparison_options)
+                            evidence = echo_evidence(root, audible=True, **comparison_options)
                         elif echo_mode:
                             speech = echo_query(endpoint, root, proc=proc, env=pulse_env, route=route, trace=trace)
                             evidence = echo_evidence(root, audible=True)
@@ -1317,10 +1344,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         else:
                             speech = audible_query(proc, endpoint, root, pulse_env, route, trace=trace)
                             evidence = audible_evidence(root)
-                    elif echo_comparison:
+                    elif comparison_mode:
                         dispatcher_version = require_p19_dispatcher(root)
-                        speech = echo_query(endpoint, root, comparison=True)
-                        evidence = echo_evidence(root, comparison=True)
+                        speech = echo_query(endpoint, root, **comparison_options)
+                        evidence = echo_evidence(root, **comparison_options)
                     elif echo_mode:
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = echo_query(endpoint, root)
@@ -1389,9 +1416,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                           "actual_orca_keyboard_echo_tested": False,
                           "audible_playback_tested": False, "audible_interruption_tested": False,
                           "activation_authorized": False}
-                if echo_comparison:
-                    result.update(scope=("private_explicit_pulse_shift_pronunciation_comparison" if audible_test
-                                         else "private_alsa_null_shift_pronunciation_comparison"),
+                if comparison_mode:
+                    audio_scope = "private_explicit_pulse" if audible_test else "private_alsa_null"
+                    subject = "letter_a" if standalone_comparison else "shift"
+                    result.update(scope=f"{audio_scope}_{subject}_pronunciation_comparison",
                                   pronunciation_comparison_only=True,
                                   original_mapping_changed=False, operator_choice_required=True)
                 if audible_test:
@@ -1592,6 +1620,10 @@ if __name__ == "__main__":
                       help="P27 comparison: fixed repeated Shift A candidates via ALSA null")
     mode.add_argument("--shift-pronunciation-audible-test", metavar="VERIFIED_SINK",
                       help="P27 comparison: explicit local listening for Shift A candidates")
+    mode.add_argument("--letter-a-pronunciation-test", action="store_true",
+                      help="P27 comparison: fixed repeated standalone A candidates via ALSA null")
+    mode.add_argument("--letter-a-pronunciation-audible-test", metavar="VERIFIED_SINK",
+                      help="P27 comparison: explicit local listening for standalone A candidates")
     mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
                       help="explicit audible playback on the previously discovered exact default sink")
     mode.add_argument("--audible-repeat-test", metavar="VERIFIED_SINK",
@@ -1613,7 +1645,9 @@ if __name__ == "__main__":
                                      combined_audio_sink=args.combined_audible_test, echo_test=args.echo_test,
                                      echo_audio_sink=args.echo_audible_test,
                                      echo_compare_test=args.shift_pronunciation_test,
-                                     echo_compare_audio_sink=args.shift_pronunciation_audible_test), indent=2))
+                                     echo_compare_audio_sink=args.shift_pronunciation_audible_test,
+                                     standalone_compare_test=args.letter_a_pronunciation_test,
+                                     standalone_compare_audio_sink=args.letter_a_pronunciation_audible_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))

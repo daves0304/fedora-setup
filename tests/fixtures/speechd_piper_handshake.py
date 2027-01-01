@@ -40,6 +40,11 @@ P27_COMPARE_GROUPS = (("reference", "CHAR", "a", "ay"),
 P27_COMPARE_REPEATS = 3
 P27_COMPARE_EVENTS = tuple(group[1:] for group in P27_COMPARE_GROUPS
                            for _ in range(P27_COMPARE_REPEATS)) + (P27_EVENTS[-1],)
+P27_LETTER_GROUPS = (("literal", "CHAR", "a", "A"),
+                     ("explicit_letter", "CHAR", "a", "letter A"),
+                     ("alpha_context", "CHAR", "a", "A as in alpha"))
+P27_LETTER_EVENTS = tuple(group[1:] for group in P27_LETTER_GROUPS
+                         for _ in range(P27_COMPARE_REPEATS)) + (P27_EVENTS[-1],)
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -456,7 +461,8 @@ class AsyncQualification:
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
-          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False, echo_test=False, echo_compare_test=False):
+          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False, echo_test=False,
+          echo_compare_test=False, standalone_compare_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -465,7 +471,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
     modes = (interruption_test, async_interruption_test, rate_test, async_rate_test,
-             volume_test, combined_test, echo_test, echo_compare_test)
+             volume_test, combined_test, echo_test, echo_compare_test, standalone_compare_test)
     if any(modes) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
     if sum(modes) > 1:
@@ -484,11 +490,13 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     pending_rate = None
     pending_combined = None
     pending_echo = False
-    echo_mode = echo_test or echo_compare_test
-    echo_events = P27_COMPARE_EVENTS if echo_compare_test else P27_EVENTS
+    echo_mode = echo_test or echo_compare_test or standalone_compare_test
+    echo_events = (P27_LETTER_EVENTS if standalone_compare_test else
+                   P27_COMPARE_EVENTS if echo_compare_test else P27_EVENTS)
     if echo_mode:
-        print("P27_COMPARE_MODEL_LOADED" if echo_compare_test else "P27_MODEL_LOADED",
-              file=sys.stderr, flush=True)
+        marker = ("P27_LETTER_MODEL_LOADED" if standalone_compare_test else
+                  "P27_COMPARE_MODEL_LOADED" if echo_compare_test else "P27_MODEL_LOADED")
+        print(marker, file=sys.stderr, flush=True)
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
@@ -636,7 +644,8 @@ def main():
                                {"verified_model", "engine", "volume_test"},
                                {"verified_model", "engine", "combined_test"},
                                {"verified_model", "engine", "echo_test"},
-                               {"verified_model", "engine", "echo_compare_test"}):
+                               {"verified_model", "engine", "echo_compare_test"},
+                               {"verified_model", "engine", "standalone_compare_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -654,6 +663,8 @@ def main():
             raise ValueError("unexpected echo qualification selector")
         if "echo_compare_test" in config and config["echo_compare_test"] is not True:
             raise ValueError("unexpected echo comparison qualification selector")
+        if "standalone_compare_test" in config and config["standalone_compare_test"] is not True:
+            raise ValueError("unexpected standalone letter comparison qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -675,7 +686,8 @@ def main():
               volume_test=config.get("volume_test", False),
               combined_test=config.get("combined_test", False),
               echo_test=config.get("echo_test", False),
-              echo_compare_test=config.get("echo_compare_test", False))
+              echo_compare_test=config.get("echo_compare_test", False),
+              standalone_compare_test=config.get("standalone_compare_test", False))
     except EOFError:
         return 0
     except Exception as exc:
