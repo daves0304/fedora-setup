@@ -20,6 +20,7 @@ P20_LONG_TEXT = ("Cori is reading a longer qualification passage. "
                  "The final sentence ends the test")
 MAX_FRAME_BYTES = 10000
 P23_RATES = (0, -100, 100, 0)
+P24_RATES = (0, -100, 100, -100, 100, 0)
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -188,9 +189,9 @@ def p23_speak(engine, emit, number, rate):
 
 
 class AsyncQualification:
-    """P20 only: independent command reader, single PCM writer, no test gate."""
+    """Independent command reader, single PCM writer, no test gate."""
 
-    def __init__(self, engine, emit, fatal=os._exit):
+    def __init__(self, engine, emit, fatal=os._exit, rate_mode=False):
         self.engine = engine
         self.emit = emit
         self.fatal = fatal
@@ -198,6 +199,7 @@ class AsyncQualification:
         self.active = None
         self.worker = None
         self.number = 0
+        self.rate_mode = rate_mode
         self.log("P20_MODEL_LOADED")
 
     @staticmethod
@@ -205,21 +207,32 @@ class AsyncQualification:
         print(message, file=sys.stderr, flush=True)
 
     def expected_text(self):
+        if self.rate_mode:
+            if self.number >= len(P24_RATES):
+                raise ValueError("unexpected extra P24 request")
+            return P20_LONG_TEXT if self.number == 3 else PCM_TEST_TEXT
         if self.number >= 5:
             raise ValueError("unexpected extra P20 request")
         return P20_LONG_TEXT if self.number in (1, 3) else PCM_TEST_TEXT
 
-    def start(self, text):
+    def start(self, text, rate=None):
         with self.lock:
             if self.active is not None or text != self.expected_text():
                 raise ValueError("unexpected P20 synthesis request")
+            if self.rate_mode:
+                if type(rate) is not int or rate != P24_RATES[self.number]:
+                    raise ValueError("P24 missing or unexpected per-request rate")
+            elif rate is not None:
+                raise ValueError("unexpected rate outside P24")
             self.number += 1
             number = self.number
             cancel = threading.Event()
             self.active = cancel
             self.stop_ns = None
             reply("200 OK SPEAKING", "701 BEGIN")
-            self.worker = threading.Thread(target=self.run, args=(number, text, cancel), daemon=True)
+            # Capture the validated rate in the worker's immutable arguments;
+            # the command reader never changes settings of an active request.
+            self.worker = threading.Thread(target=self.run, args=(number, text, cancel, rate), daemon=True)
             self.worker.start()
 
     def stop(self):
@@ -241,7 +254,7 @@ class AsyncQualification:
             if self.worker.is_alive():
                 raise ValueError("P20 worker did not exit")
 
-    def run(self, number, text, cancel):
+    def run(self, number, text, cancel, rate=None):
         total = frames = 0
         entered = False
 
@@ -268,7 +281,13 @@ class AsyncQualification:
 
         try:
             self.log(f"P20_START {number}")
-            result = self.engine.synthesize(text, consume, cancelled)
+            if self.rate_mode:
+                multiplier = 2.0 ** (-rate / 100.0)
+                self.log(f"P24_START {number} {rate} {multiplier}")
+                result = self.engine.synthesize(text, consume, cancelled,
+                                                length_scale_multiplier=multiplier)
+            else:
+                result = self.engine.synthesize(text, consume, cancelled)
             with self.lock:
                 stopped = cancel.is_set()
                 outcome = "cancelled" if stopped else "completed"
@@ -276,6 +295,8 @@ class AsyncQualification:
                         or (not stopped and (total <= 0 or result["pcm_bytes"] != total))):
                     raise ValueError("P20 synthesis outcome or coverage mismatch")
                 latency = str(time.monotonic_ns() - self.stop_ns) if stopped else "-"
+                if self.rate_mode:
+                    self.log(f"P24_SCALE {number} {result['length_scale']}")
                 self.log(f"P20_RESULT {number} {outcome} {total} {frames} "
                          f"{result['pcm_bytes']} {latency}")
                 # All synthesis and PCM writes have finished, including iterator
@@ -290,7 +311,7 @@ class AsyncQualification:
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
-          rate_test=False):
+          rate_test=False, async_rate_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -298,11 +319,12 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     if voice.config.sample_rate != 22050:
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
-    if (interruption_test or async_interruption_test or rate_test) and engine is None:
+    if (interruption_test or async_interruption_test or rate_test or async_rate_test) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
-    if sum((interruption_test, async_interruption_test, rate_test)) > 1:
+    if sum((interruption_test, async_interruption_test, rate_test, async_rate_test)) > 1:
         raise ValueError("select one qualification mode")
-    async_speech = AsyncQualification(engine, emit) if async_interruption_test else None
+    async_speech = (AsyncQualification(engine, emit, rate_mode=async_rate_test)
+                    if async_interruption_test or async_rate_test else None)
     number = 0
     if interruption_test:
         print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
@@ -337,13 +359,15 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             settings = parameters(stream)
-            if rate_test:
+            if rate_test or async_rate_test:
                 rate = p23_rate(settings)
-                if (number >= len(P23_RATES) or pending_rate is not None
-                        or rate != P23_RATES[number]):
-                    raise ValueError("P23 unexpected or duplicate per-request rate")
+                sequence = P24_RATES if async_rate_test else P23_RATES
+                n = async_speech.number if async_rate_test else number
+                if n >= len(sequence) or pending_rate is not None or rate != sequence[n]:
+                    raise ValueError(f"{'P24' if async_rate_test else 'P23'} unexpected or duplicate per-request rate")
                 pending_rate = rate
-                print(f"P23_SET {number + 1} {rate}", file=sys.stderr, flush=True)
+                print(f"{'P24' if async_rate_test else 'P23'}_SET {n + 1} {rate}",
+                      file=sys.stderr, flush=True)
             else:
                 print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
             reply("203 OK SETTINGS RECEIVED")
@@ -354,7 +378,13 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
                 reply("301 ERROR CANT SPEAK")
                 return
             if async_speech:
-                async_speech.start(expected)
+                if async_rate_test:
+                    if pending_rate is None:
+                        raise ValueError("P24 speech without fresh rate setting")
+                    rate, pending_rate = pending_rate, None
+                    async_speech.start(expected, rate=rate)
+                else:
+                    async_speech.start(expected)
                 continue
             if rate_test and pending_rate is None:
                 raise ValueError("P23 speech without fresh rate setting")
@@ -396,7 +426,8 @@ def main():
         if set(config) not in ({"verified_model"}, {"verified_model", "engine"},
                                {"verified_model", "engine", "interruption_test"},
                                {"verified_model", "engine", "async_interruption_test"},
-                               {"verified_model", "engine", "rate_test"}):
+                               {"verified_model", "engine", "rate_test"},
+                               {"verified_model", "engine", "async_rate_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -404,6 +435,8 @@ def main():
             raise ValueError("unexpected async interruption qualification selector")
         if "rate_test" in config and config["rate_test"] is not True:
             raise ValueError("unexpected rate qualification selector")
+        if "async_rate_test" in config and config["async_rate_test"] is not True:
+            raise ValueError("unexpected asynchronous rate qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -420,7 +453,8 @@ def main():
         serve(sys.stdin, lambda: PiperVoice.load(str(model)), engine_factory,
               interruption_test=config.get("interruption_test", False),
               async_interruption_test=config.get("async_interruption_test", False),
-              rate_test=config.get("rate_test", False))
+              rate_test=config.get("rate_test", False),
+              async_rate_test=config.get("async_rate_test", False))
     except EOFError:
         return 0
     except Exception as exc:
