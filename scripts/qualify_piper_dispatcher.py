@@ -41,6 +41,12 @@ P25_VOLUMES = (100, 0, -50, -100, 100)
 P26_SETTINGS = ((0, 100), (-100, 0), (100, -50), (-100, 0),
                 (100, 100), (0, -100), (0, 100))
 
+P27_EVENTS = (("CHAR", "a", "ay"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
+              ("CHAR", "space", "space"), ("CHAR", ".", "full stop"),
+              ("CHAR", "é", "ee acute"), ("KEY", "enter", "enter"),
+              ("KEY", "backspace", "backspace"), ("KEY", "left", "left arrow"),
+              ("KEY", "shift_a", "shift ay"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
+
 
 def load_local(name):
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / (name + ".py"))
@@ -170,6 +176,16 @@ class InterruptionProbe:
         if read_frame(self.stream) != (230, []):
             raise ValueError("P19 SSIP SPEAK refused")
         self.client.sendall(text.encode("ascii") + b"\r\n.\r\n")
+        return self.queued_reply()
+
+    def submit_echo(self, command, token):
+        if command not in ("CHAR", "KEY") or not any(
+                (command, token) == event[:2] for event in P27_EVENTS):
+            raise ValueError("P27 unexpected qualification echo")
+        self.client.sendall(f"{command} {token}\r\n".encode("utf-8"))
+        return self.queued_reply()
+
+    def queued_reply(self):
         early = []
         # Speech may begin/end before the queued reply reaches the client.
         for _ in range(4):
@@ -250,6 +266,16 @@ def dispatcher_frame_groups(log):
     if frames(parts[0]):
         raise ValueError("P19 audio without a preceding SPEAK")
     return [frames(part) for part in parts[1:]]
+
+
+def dispatcher_echo_groups(log):
+    """Recognize every 0.12.1 speech command, not just SPEAK."""
+    parts = re.split(r"Command sent to output module: \|(SPEAK|CHAR|KEY|SOUND_ICON)\n\|", log)
+    PCM = r"Got audio: eventually (\d+) bytes"
+    if re.search(PCM, parts[0]):
+        raise ValueError("P27 PCM without a preceding speech command")
+    return [(parts[i], list(map(int, re.findall(PCM, parts[i + 1]))))
+            for i in range(1, len(parts), 2)]
 
 
 def wait_for_p19_gate(root):
@@ -766,6 +792,118 @@ def volume_evidence(root, audible=False):
             "amplitude_observation": "module_emitted_signed_int16_pcm"}
 
 
+def echo_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
+    """One warm model; exact ordered SSIP character/key requests, then text."""
+    audible = proc is not None
+    if (audible and (env is None or route is None)
+            or not audible and any(item is not None for item in (env, route, trace))):
+        raise ValueError("P27 inconsistent audio observation context")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(P19_TIMEOUT)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            probe = InterruptionProbe(client, stream)
+            probe.setup()
+
+            def read_defaults():
+                for name, wanted in (("RATE", "0"), ("VOLUME", "100"), ("LANGUAGE", "en-gb")):
+                    probe.send(f"GET {name}")
+                    if read_frame(stream) != (251, [wanted]):
+                        raise ValueError("P27 default setting or language readback mismatch")
+
+            for command, code in (("SET SELF RATE 0", 203), ("SET SELF VOLUME 100", 218),
+                                  ("SET SELF LANGUAGE en-GB", 201)):
+                probe.send(command)
+                if read_frame(stream) != (code, []):
+                    raise ValueError("P27 default setting or language refused")
+            # 0.12.1 SET LANGUAGE lowercases the supplied language.
+            read_defaults()
+            requests = []
+            for number, (command, token, text) in enumerate(P27_EVENTS, 1):
+                started = time.monotonic()
+                message, early = (probe.submit(token) if command == "SPEAK"
+                                  else probe.submit_echo(command, token))
+                item = {"message_id": message, "command": command, "input": token,
+                        "expected_spoken_text": text, "outcome": "completed"}
+                probe.lifecycle(message, early, (701,) if audible else (701, 702))
+                if audible:
+                    item["pulse_stream_index"] = wait_for_p21_stream(
+                        proc, root, env, route, number, trace=trace, echo_mode=True)
+                    probe.lifecycle(message, [], (702,))
+                item["request_to_terminal_observation_seconds"] = round(time.monotonic() - started, 6)
+                requests.append(item)
+                if audible and number < len(P27_EVENTS):
+                    time.sleep(P21_LISTEN_SECONDS)
+            read_defaults()
+            client.settimeout(P19_QUIET_SECONDS)
+            try:
+                stream.peek(1)
+            except socket.timeout:
+                pass
+            else:
+                raise ValueError("P27 unexpected SSIP data or close after recovery")
+            result = {"client_id": probe.client_id, "requests": requests, "rate": 0,
+                      "volume": 100, "language": "en-gb",
+                      "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
+            if audible:
+                result["listening_gap_seconds"] = P21_LISTEN_SECONDS
+            return result
+
+
+def echo_evidence(root, audible=False):
+    """Exact command, fixed mapping, native PCM and diagnostic timing evidence."""
+    module_log, daemon_log = read_p19_logs(root)
+    if audible:
+        require_pulse_backend(root, module_log, daemon_log)
+    lines = [line for line in module_log.splitlines() if line.startswith("P27_")]
+    groups = dispatcher_echo_groups(daemon_log)
+    if (not lines or lines.pop(0) != "P27_MODEL_LOADED"
+            or [command for command, _ in groups] != [event[0] for event in P27_EVENTS]
+            or any(marker in daemon_log for marker in
+                   ("Opening audio failed:", "Discarding audio still coming from the synth",
+                    "Clearing playback queue."))
+            or any(marker in module_log for marker in
+                   ("QUALIFICATION_ERROR", "FIXED_TEXT_REFUSED", "QUALIFICATION_SPEECH_REFUSED"))):
+        raise ValueError("P27 wrong model, speech command sequence or audio state")
+    evidence = []
+    for number, ((command, token, text), (_, decoded)) in enumerate(zip(P27_EVENTS, groups), 1):
+        if lines[:2] != [f"P27_SET {number} 0 100 en-gb",
+                        f"P27_START {number} {command} {token!r} {text!r}"]:
+            raise ValueError("P27 missing or incorrect fixed echo mapping")
+        del lines[:2]
+        emitted = []
+        peak = energy = 0
+        while lines and (match := re.fullmatch(rf"P27_FRAME {number} (\d+) (\d+) (\d+)", lines[0])):
+            size, frame_peak, frame_energy = map(int, match.groups())
+            lines.pop(0)
+            if not valid_amplitude(size, frame_peak, frame_energy):
+                raise ValueError("P27 invalid PCM frame or amplitude evidence")
+            emitted.append(size)
+            peak = max(peak, frame_peak)
+            energy += frame_energy
+        match = re.fullmatch(rf"P27_RESULT {number} (\d+) (\d+) ([0-9.eE+-]+) ([0-9.eE+-]+)",
+                             lines.pop(0) if lines else "")
+        total = sum(emitted)
+        if (match is None or not 0 < total <= 60 * 22050 * 2
+                or int(match[1]) != total or int(match[2]) != len(emitted) or decoded != emitted):
+            raise ValueError("P27 emitted and dispatcher PCM evidence differs")
+        first, elapsed = map(float, match.groups()[2:])
+        if not math.isfinite(first) or not math.isfinite(elapsed) or not 0 <= first <= elapsed:
+            raise ValueError("P27 invalid native timing evidence")
+        validate_peak(peak, energy, 1.0)
+        evidence.append({"command": command, "input": token, "expected_spoken_text": text,
+                         "module_pcm_bytes": total, "dispatcher_pcm_bytes": sum(decoded),
+                         "dispatcher_frames": len(decoded), "module_pcm_peak": peak,
+                         "module_pcm_rms": round(math.sqrt(energy / (total // 2)), 6),
+                         "native_first_chunk_seconds": first, "native_elapsed_seconds": elapsed})
+    if lines:
+        raise ValueError("P27 extra module activity after recovery")
+    return {"model_loads": 1, "module_requests": len(P27_EVENTS), "requests": evidence,
+            "command_sequence_verified": True, "fixed_mapping_verified": True,
+            "native_timing_observed": True,
+            "amplitude_observation": "module_emitted_signed_int16_pcm"}
+
+
 class StreamTrace:
     """Bounded, change-only private stream observations, including refusals."""
 
@@ -797,7 +935,7 @@ class StreamTrace:
                 "records": self.records}
 
 
-def wait_for_p21_stream(proc, root, env, route, number, trace=None):
+def wait_for_p21_stream(proc, root, env, route, number, trace=None, echo_mode=False):
     deadline = time.monotonic() + P19_TIMEOUT
     pending_index = None
     pending_deadline = deadline
@@ -805,7 +943,8 @@ def wait_for_p21_stream(proc, root, env, route, number, trace=None):
         if proc.poll() is not None:
             raise ValueError("P21 private daemon exited before playback observation")
         _, daemon_log = read_p19_logs(root)
-        groups = dispatcher_frame_groups(daemon_log)
+        groups = ([frames for _, frames in dispatcher_echo_groups(daemon_log)]
+                  if echo_mode else dispatcher_frame_groups(daemon_log))
         if len(groups) > number:
             raise ValueError("P21 unexpected additional speech request")
         if len(groups) == number and groups[-1]:
@@ -1026,16 +1165,17 @@ def audible_cleanup(env, route, pid, trace, termination_error=None):
 def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False,
             audio_sink=None, expected_audio_route=None, rate_test=False,
             rate_interruption_test=False, rate_audio_sink=None, volume_test=False, volume_audio_sink=None,
-            combined_test=False, combined_audio_sink=None):
+            combined_test=False, combined_audio_sink=None, echo_test=False, echo_audio_sink=None):
     audible_test = any(sink is not None for sink in
-                       (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink))
+                       (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink, echo_audio_sink))
     rate_async = rate_interruption_test or rate_audio_sink is not None
     volume_mode = volume_test or volume_audio_sink is not None
     combined_mode = combined_test or combined_audio_sink is not None
+    echo_mode = echo_test or echo_audio_sink is not None
     INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audio_sink is not None,
                            rate_test, rate_interruption_test, rate_audio_sink is not None,
                            volume_test, volume_audio_sink is not None, combined_test,
-                           combined_audio_sink is not None)) <= 1,
+                           combined_audio_sink is not None, echo_test, echo_audio_sink is not None)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
@@ -1054,13 +1194,15 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             module.chmod(0o700)
             config = root / "config/modules/qualification-piper.json"
             settings = {"verified_model": str(root / "model" / (INFERENCE.VOICE + ".onnx"))}
-            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode:
+            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode or echo_mode:
                 engine = root / "piper_engine.py"
                 shutil.copyfile(ROOT / "roles/fedora_accessibility_speech/files/piper_engine.py", engine)
                 settings["engine"] = str(engine)
             if interruption_test:
                 settings["interruption_test"] = True
-            if combined_mode:
+            if echo_mode:
+                settings["echo_test"] = True
+            elif combined_mode:
                 settings["combined_test"] = True
             elif volume_mode:
                 settings["volume_test"] = True
@@ -1075,6 +1217,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             if audible_test:
                 pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
                 route = AUDIO_ROUTE.route_snapshot(pulse_env,
+                                                   echo_audio_sink if echo_mode else
                                                    combined_audio_sink if combined_mode else
                                                    volume_audio_sink if volume_mode else
                                                    rate_audio_sink if rate_async else audio_sink)
@@ -1082,9 +1225,12 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                                   "Audio route changed between audible qualification runs")
                 trace = StreamTrace()
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
+            # P27 isolates the module's exact character mapping. Do not load
+            # symbol dictionaries which could convert CHAR into SPEAK.
+            echo_config = 'SymbolsPreproc "none"\n' if echo_mode else ""
             (root / "config/speechd.conf").write_text(
-                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode else 'LogLevel 4\n') +
-                audio_config +
+                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode or echo_mode else 'LogLevel 4\n') +
+                audio_config + echo_config +
                 'AddModule "qualification-piper" "qualification_piper" "qualification-piper.json"\n'
                 'DefaultModule qualification-piper\n', encoding="ascii")
             alsa = DISPATCHER.write_null_audio_config(root)
@@ -1114,7 +1260,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
                     if audible_test:
                         dispatcher_version = require_p19_dispatcher(root)
-                        if combined_mode:
+                        if echo_mode:
+                            speech = echo_query(endpoint, root, proc=proc, env=pulse_env, route=route, trace=trace)
+                            evidence = echo_evidence(root, audible=True)
+                        elif combined_mode:
                             speech = rate_interruption_query(endpoint, root, proc=proc, env=pulse_env,
                                                              route=route, trace=trace, combined=True)
                             evidence = audible_evidence(root, combined=True)
@@ -1129,6 +1278,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         else:
                             speech = audible_query(proc, endpoint, root, pulse_env, route, trace=trace)
                             evidence = audible_evidence(root)
+                    elif echo_mode:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = echo_query(endpoint, root)
+                        evidence = echo_evidence(root)
                     elif combined_mode:
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = rate_interruption_query(endpoint, root, combined=True)
@@ -1180,6 +1333,25 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                             diagnostics["audio_cleanup"] = cleanup
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure) or type(failure).__name__, code, diagnostics)
+            if echo_mode:
+                result = {"passed": True, "modules": modules, "voices": voices,
+                          "model_verified": True,
+                          "scope": ("private_explicit_pulse_character_key_echo" if audible_test
+                                    else "private_alsa_null_character_key_echo"),
+                          "speech_requested": True,
+                          "audio_target": "explicit_user_pulse_sink" if audible_test else "private_alsa_null",
+                          "dispatcher_version": dispatcher_version, "speech": speech, "pcm": evidence,
+                          "character_protocol_tested": True, "key_protocol_tested": True,
+                          "fixed_english_echo_vocabulary_only": True, "echo_interruption_tested": False,
+                          "actual_orca_keyboard_echo_tested": False,
+                          "audible_playback_tested": False, "audible_interruption_tested": False,
+                          "activation_authorized": False}
+                if audible_test:
+                    result.update(audio_route=route, private_playback_stream_verified=True,
+                                  audio_route_unchanged_at_readback=True, private_playback_stream_removed=True,
+                                  private_audio_stream_trace=trace.evidence(), audio_cleanup=cleanup,
+                                  operator_audibility_confirmation_required=True)
+                return result
             if combined_mode:
                 result = {"passed": True, "modules": modules, "voices": voices,
                           "model_verified": True,
@@ -1364,6 +1536,10 @@ if __name__ == "__main__":
                       help="P26: combined rate/gain, interruption, recovery and mute via ALSA null")
     mode.add_argument("--combined-audible-test", metavar="VERIFIED_SINK",
                       help="P26: explicit audible combined controls on exact default sink")
+    mode.add_argument("--echo-test", action="store_true",
+                      help="P27: isolated fixed character/key echo via ALSA null")
+    mode.add_argument("--echo-audible-test", metavar="VERIFIED_SINK",
+                      help="P27: explicit audible fixed character/key echo on exact default sink")
     mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
                       help="explicit audible playback on the previously discovered exact default sink")
     mode.add_argument("--audible-repeat-test", metavar="VERIFIED_SINK",
@@ -1382,7 +1558,8 @@ if __name__ == "__main__":
                                      rate_audio_sink=args.rate_audible_test, volume_test=args.volume_test,
                                      volume_audio_sink=args.volume_audible_test,
                                      combined_test=args.combined_interruption_test,
-                                     combined_audio_sink=args.combined_audible_test), indent=2))
+                                     combined_audio_sink=args.combined_audible_test, echo_test=args.echo_test,
+                                     echo_audio_sink=args.echo_audible_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))

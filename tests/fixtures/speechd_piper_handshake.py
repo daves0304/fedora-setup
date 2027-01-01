@@ -25,6 +25,12 @@ P24_RATES = (0, -100, 100, -100, 100, 0)
 P25_VOLUMES = (100, 0, -50, -100, 100)
 P26_SETTINGS = ((0, 100), (-100, 0), (100, -50), (-100, 0),
                 (100, 100), (0, -100), (0, 100))
+# Fixed qualification vocabulary, not a general character/key-name lexicon.
+P27_EVENTS = (("CHAR", "a", "ay"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
+              ("CHAR", "space", "space"), ("CHAR", ".", "full stop"),
+              ("CHAR", "é", "ee acute"), ("KEY", "enter", "enter"),
+              ("KEY", "backspace", "backspace"), ("KEY", "left", "left arrow"),
+              ("KEY", "shift_a", "shift ay"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -249,6 +255,49 @@ def p25_speak(engine, emit, number, volume):
     reply("702 END")
 
 
+def p27_defaults(settings):
+    # Fix the already-qualified defaults and the reviewed English locale.
+    if (p23_rate(settings) != 0 or volume_value(settings) != 100
+            or settings.get("language") != "en-gb"):
+        raise ValueError("P27 requires default rate/volume and en-GB")
+
+
+def read_echo_message(stream, expected):
+    # Distinct CHAR/KEY module data is exactly one line then the dot
+    # terminator. Only a leading dot is stuffed by 0.12.1.
+    raw = read_line(stream)
+    if raw == ".":
+        return False
+    if read_line(stream) != ".":
+        raise ValueError("P27 unexpected extra echo data")
+    if raw.startswith(".."):
+        raw = raw[1:]
+    return raw == expected
+
+
+def p27_speak(engine, emit, number, event):
+    command, token, text = event
+    print(f"P27_START {number} {command} {token!r} {text!r}", file=sys.stderr, flush=True)
+    total = frames = 0
+
+    def consume(pcm):
+        nonlocal total, frames
+        for offset in range(0, len(pcm), MAX_FRAME_BYTES):
+            piece = pcm[offset:offset + MAX_FRAME_BYTES]
+            peak, energy = pcm_stats(piece)
+            emit(piece)
+            total += len(piece)
+            frames += 1
+            print(f"P27_FRAME {number} {len(piece)} {peak} {energy}", file=sys.stderr, flush=True)
+
+    result = engine.synthesize(text, consume, lambda: False)
+    if result["outcome"] != "completed" or not frames or total != result["pcm_bytes"]:
+        raise ValueError("P27 incomplete synthesis or PCM coverage")
+    print(f"P27_RESULT {number} {total} {frames} {result['first_chunk_seconds']} "
+          f"{result['elapsed_seconds']}", file=sys.stderr, flush=True)
+    reply("702 END")
+
+
 class AsyncQualification:
     """Independent command reader, single PCM writer, no test gate."""
 
@@ -398,7 +447,7 @@ class AsyncQualification:
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
-          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False):
+          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False, echo_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -407,7 +456,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
     modes = (interruption_test, async_interruption_test, rate_test, async_rate_test,
-             volume_test, combined_test)
+             volume_test, combined_test, echo_test)
     if any(modes) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
     if sum(modes) > 1:
@@ -425,6 +474,9 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     pending_volume = None
     pending_rate = None
     pending_combined = None
+    pending_echo = False
+    if echo_test:
+        print("P27_MODEL_LOADED", file=sys.stderr, flush=True)
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
@@ -453,7 +505,13 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             settings = parameters(stream)
-            if combined_test:
+            if echo_test:
+                p27_defaults(settings)
+                if number >= len(P27_EVENTS) or pending_echo:
+                    raise ValueError("P27 unexpected or duplicate per-request settings")
+                pending_echo = True
+                print(f"P27_SET {number + 1} 0 100 en-gb", file=sys.stderr, flush=True)
+            elif combined_test:
                 pair = p26_settings(settings)
                 n = async_speech.number
                 if n >= len(P26_SETTINGS) or pending_combined is not None or pair != P26_SETTINGS[n]:
@@ -479,6 +537,22 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             else:
                 print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
             reply("203 OK SETTINGS RECEIVED")
+        elif echo_test and command in ("CHAR", "KEY", "SPEAK") and engine is not None and server_audio:
+            if not pending_echo or number >= len(P27_EVENTS):
+                raise ValueError("P27 echo without fresh settings or extra request")
+            event = P27_EVENTS[number]
+            if command != event[0]:
+                reply("301 ERROR CANT SPEAK")
+                raise ValueError("P27 unexpected echo command")
+            reply("202 OK RECEIVING MESSAGE")
+            valid = read_fixed_message(stream, event[1]) if command == "SPEAK" else read_echo_message(stream, event[1])
+            if not valid:
+                reply("301 ERROR CANT SPEAK")
+                raise ValueError("P27 unexpected echo content")
+            number += 1
+            pending_echo = False
+            reply("200 OK SPEAKING", "701 BEGIN")
+            p27_speak(engine, emit, number, event)
         elif command == "SPEAK" and engine is not None and server_audio:
             reply("202 OK RECEIVING MESSAGE")
             expected = async_speech.expected_text() if async_speech else PCM_TEST_TEXT
@@ -524,7 +598,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
                 reply("702 END")
         elif command == "STOP" and async_speech:
             async_speech.stop()
-        elif command == "STOP" and interruption_test:
+        elif command == "STOP" and (interruption_test or echo_test):
             # Idle STOP, including daemon shutdown, has no asynchronous event.
             pass
         elif command == "QUIT":
@@ -548,7 +622,8 @@ def main():
                                {"verified_model", "engine", "rate_test"},
                                {"verified_model", "engine", "async_rate_test"},
                                {"verified_model", "engine", "volume_test"},
-                               {"verified_model", "engine", "combined_test"}):
+                               {"verified_model", "engine", "combined_test"},
+                               {"verified_model", "engine", "echo_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -562,6 +637,8 @@ def main():
             raise ValueError("unexpected volume qualification selector")
         if "combined_test" in config and config["combined_test"] is not True:
             raise ValueError("unexpected combined qualification selector")
+        if "echo_test" in config and config["echo_test"] is not True:
+            raise ValueError("unexpected echo qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -581,7 +658,8 @@ def main():
               rate_test=config.get("rate_test", False),
               async_rate_test=config.get("async_rate_test", False),
               volume_test=config.get("volume_test", False),
-              combined_test=config.get("combined_test", False))
+              combined_test=config.get("combined_test", False),
+              echo_test=config.get("echo_test", False))
     except EOFError:
         return 0
     except Exception as exc:
