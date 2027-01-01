@@ -79,3 +79,7 @@ For interactive diagnostics scope locale overrides to the individual command (e.
 ### Remote versus local accessibility testing
 
 Dave normally conducts engineering and silent qualification through SSH to the Fedora laptop. Clearly label tests requiring physical listening, screen-reader interaction or other laptop-local observation; do not conflate an SSH protocol result with physical accessibility acceptance. For local-only commands Dave normally saves SSH Bash history with `history -a` and recalls the command on the laptop. Provide complete copyable commands and, when helpful, suggest staging a local-only command with `history -s` followed by `history -a` in the SSH shell without executing it there. Do not require visual navigation or assume the SSH session represents the physical desktop interaction.
+
+### Automated test reporting
+
+Default build reporting omits individual passing test names; retain the policy result, total tests, elapsed time, skipped count, failure/error names, diagnostic tracebacks and nonzero exit status. Use verbose per-test output only for explicit investigation. This reduces screen-reader effort and unnecessary transcript/token consumption without reducing test coverage.

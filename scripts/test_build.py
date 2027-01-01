@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     commands = [
         [sys.executable, "-B", str(ROOT / "scripts/check_build_policy.py")],
-        [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
+        [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-q"],
     ]
     for command in commands:
         code = subprocess.run(command, cwd=ROOT, check=False).returncode
