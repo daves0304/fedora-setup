@@ -4,6 +4,7 @@ import json
 import importlib.util
 import os
 from pathlib import Path
+import re
 import select
 import sys
 import threading
@@ -18,6 +19,9 @@ P20_LONG_TEXT = ("Cori is reading a longer qualification passage. "
                  "A new request should succeed after cancellation. "
                  "The final sentence ends the test")
 MAX_FRAME_BYTES = 10000
+P23_RATES = (0, -100, 100, 0)
+P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
+                "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
 
 def reply(*lines):
@@ -144,6 +148,45 @@ def p19_speak(engine, emit, stream, number, wait_stop):
     reply("703 STOP" if stopped else "702 END")
 
 
+def p23_rate(settings):
+    # Only the rate field is interpreted; the remaining known 0.12.1
+    # module fields are not qualified or applied by this experiment.
+    raw = settings.get("rate")
+    if (set(settings) - P23_SET_KEYS or not isinstance(raw, str)
+            or not re.fullmatch(r"-?[0-9]{1,3}", raw)):
+        raise ValueError("P23 missing or malformed rate setting")
+    rate = int(raw)
+    if str(rate) != raw or not -100 <= rate <= 100:
+        raise ValueError("P23 invalid rate setting")
+    return rate
+
+
+def p23_speak(engine, emit, number, rate):
+    """Fixed-text, synchronous rate qualification, never a live module."""
+    # Local, monotonic mapping: double/halve the default length scale
+    # at the slow/fast endpoint, not a promise of exact speech duration.
+    multiplier = 2.0 ** (-rate / 100.0)
+    total = frames = 0
+    print(f"P23_START {number} {rate} {multiplier}", file=sys.stderr, flush=True)
+
+    def consume(pcm):
+        nonlocal total, frames
+        for offset in range(0, len(pcm), MAX_FRAME_BYTES):
+            piece = pcm[offset:offset + MAX_FRAME_BYTES]
+            emit(piece)
+            total += len(piece)
+            frames += 1
+            print(f"P23_FRAME {number} {len(piece)}", file=sys.stderr, flush=True)
+
+    result = engine.synthesize(PCM_TEST_TEXT, consume, lambda: False,
+                               length_scale_multiplier=multiplier)
+    if result["outcome"] != "completed" or not frames or total != result["pcm_bytes"]:
+        raise ValueError("P23 incomplete synthesis or PCM coverage")
+    print(f"P23_RESULT {number} {total} {frames} {result['length_scale']}",
+          file=sys.stderr, flush=True)
+    reply("702 END")
+
+
 class AsyncQualification:
     """P20 only: independent command reader, single PCM writer, no test gate."""
 
@@ -246,7 +289,8 @@ class AsyncQualification:
 
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
-          interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False):
+          interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
+          rate_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -254,14 +298,17 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     if voice.config.sample_rate != 22050:
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
-    if (interruption_test or async_interruption_test) and engine is None:
-        raise ValueError("P19/P20 requires the persistent engine")
-    if interruption_test and async_interruption_test:
-        raise ValueError("select one interruption mode")
+    if (interruption_test or async_interruption_test or rate_test) and engine is None:
+        raise ValueError("qualification mode requires the persistent engine")
+    if sum((interruption_test, async_interruption_test, rate_test)) > 1:
+        raise ValueError("select one qualification mode")
     async_speech = AsyncQualification(engine, emit) if async_interruption_test else None
     number = 0
     if interruption_test:
         print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
+    if rate_test:
+        print("P23_MODEL_LOADED", file=sys.stderr, flush=True)
+    pending_rate = None
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
@@ -289,8 +336,16 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             reply("304 CANT LIST VOICES")
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
-            parameters(stream)
-            print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
+            settings = parameters(stream)
+            if rate_test:
+                rate = p23_rate(settings)
+                if (number >= len(P23_RATES) or pending_rate is not None
+                        or rate != P23_RATES[number]):
+                    raise ValueError("P23 unexpected or duplicate per-request rate")
+                pending_rate = rate
+                print(f"P23_SET {number + 1} {rate}", file=sys.stderr, flush=True)
+            else:
+                print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
             reply("203 OK SETTINGS RECEIVED")
         elif command == "SPEAK" and engine is not None and server_audio:
             reply("202 OK RECEIVING MESSAGE")
@@ -301,11 +356,17 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             if async_speech:
                 async_speech.start(expected)
                 continue
+            if rate_test and pending_rate is None:
+                raise ValueError("P23 speech without fresh rate setting")
             reply("200 OK SPEAKING", "701 BEGIN")
             print("QUALIFICATION_TEXT_ACCEPTED", file=sys.stderr, flush=True)
             if interruption_test:
                 number += 1
                 p19_speak(engine, emit, stream, number, wait_stop)
+            elif rate_test:
+                number += 1
+                rate, pending_rate = pending_rate, None
+                p23_speak(engine, emit, number, rate)
             else:
                 result = engine.synthesize(PCM_TEST_TEXT, emit, lambda: False)
                 if result["outcome"] != "completed" or result["pcm_bytes"] <= 0:
@@ -334,12 +395,15 @@ def main():
         config = json.loads(Path(sys.argv[1]).read_text())
         if set(config) not in ({"verified_model"}, {"verified_model", "engine"},
                                {"verified_model", "engine", "interruption_test"},
-                               {"verified_model", "engine", "async_interruption_test"}):
+                               {"verified_model", "engine", "async_interruption_test"},
+                               {"verified_model", "engine", "rate_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
         if "async_interruption_test" in config and config["async_interruption_test"] is not True:
             raise ValueError("unexpected async interruption qualification selector")
+        if "rate_test" in config and config["rate_test"] is not True:
+            raise ValueError("unexpected rate qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -355,7 +419,8 @@ def main():
             engine_factory = module.PersistentPiperEngine
         serve(sys.stdin, lambda: PiperVoice.load(str(model)), engine_factory,
               interruption_test=config.get("interruption_test", False),
-              async_interruption_test=config.get("async_interruption_test", False))
+              async_interruption_test=config.get("async_interruption_test", False),
+              rate_test=config.get("rate_test", False))
     except EOFError:
         return 0
     except Exception as exc:

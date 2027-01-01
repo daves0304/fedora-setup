@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 from importlib.metadata import version
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -34,6 +35,7 @@ P22_RUNS = 3
 P22_BETWEEN_RUN_SECONDS = 3.0
 # Qualification safety budget, NOT a PipeWire timing guarantee or fixed delay.
 P22_INITIAL_LINK_BUDGET = 0.5
+P23_RATES = (0, -100, 100, 0)
 
 
 def load_local(name):
@@ -437,6 +439,98 @@ def async_interruption_evidence(root, audible=False):
     return {"model_loads": 1, "module_requests": request_count, "requests": evidence}
 
 
+def rate_query(endpoint):
+    """Correlate four identical fixed phrases at default, slow, fast, reset."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(P19_TIMEOUT)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            probe = InterruptionProbe(client, stream)
+            probe.setup()
+
+            def read_rate(expected):
+                probe.send("GET RATE")
+                if read_frame(stream) != (251, [str(expected)]):
+                    raise ValueError("P23 SSIP rate readback mismatch")
+
+            requests = []
+            for number, rate in enumerate(P23_RATES, 1):
+                probe.send(f"SET SELF RATE {rate}")
+                if read_frame(stream) != (203, []):
+                    raise ValueError("P23 SSIP rate setting refused")
+                read_rate(rate)
+                if number == 1:
+                    for invalid, code in ((-101, 410), (101, 409)):
+                        probe.send(f"SET SELF RATE {invalid}")
+                        if read_frame(stream) != (code, []):
+                            raise ValueError("P23 out-of-range SSIP rate not refused")
+                        read_rate(rate)
+                message, early = probe.submit()
+                probe.lifecycle(message, early, (701, 702))
+                requests.append({"message_id": message, "rate": rate, "outcome": "completed"})
+            client.settimeout(P19_QUIET_SECONDS)
+            try:
+                stream.peek(1)
+            except socket.timeout:
+                pass
+            else:
+                raise ValueError("P23 unexpected SSIP data or close after reset")
+            return {"client_id": probe.client_id, "requests": requests,
+                    "out_of_range_rates_refused": [-101, 101],
+                    "post_reset_quiet_seconds": P19_QUIET_SECONDS}
+
+
+def rate_evidence(root):
+    """Require independent per-message PCM accounting and actual duration order."""
+    module_log, daemon_log = read_p19_logs(root)
+    lines = [line for line in module_log.splitlines() if line.startswith("P23_")]
+    groups = dispatcher_frame_groups(daemon_log)
+    if (not lines or lines.pop(0) != "P23_MODEL_LOADED" or len(groups) != len(P23_RATES)
+            or "Opening audio failed:" in daemon_log
+            or "Discarding audio still coming from the synth" in daemon_log
+            or "QUALIFICATION_ERROR" in module_log):
+        raise ValueError("P23 unexpected model, audio or request count")
+    evidence = []
+    default_scale = None
+    for number, (rate, decoded) in enumerate(zip(P23_RATES, groups), 1):
+        multiplier = 2.0 ** (-rate / 100.0)
+        if lines[:2] != [f"P23_SET {number} {rate}", f"P23_START {number} {rate} {multiplier}"]:
+            raise ValueError("P23 missing or incorrect per-request rate")
+        del lines[:2]
+        emitted = []
+        while lines and (match := re.fullmatch(rf"P23_FRAME {number} (\d+)", lines[0])):
+            emitted.append(int(match[1]))
+            lines.pop(0)
+            if not 0 < emitted[-1] <= P19_FRAME_BYTES or emitted[-1] % 2:
+                raise ValueError("P23 invalid PCM frame")
+        match = re.fullmatch(rf"P23_RESULT {number} (\d+) (\d+) ([0-9.eE+-]+)",
+                             lines.pop(0) if lines else "")
+        total = sum(emitted)
+        if (match is None or not 0 < total <= 60 * 22050 * 2
+                or int(match[1]) != total or int(match[2]) != len(emitted) or decoded != emitted):
+            raise ValueError("P23 emitted and dispatcher PCM evidence differs")
+        scale = float(match[3])
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("P23 invalid effective length scale")
+        if default_scale is None:
+            default_scale = scale
+        if not math.isclose(scale, default_scale * multiplier, rel_tol=1e-9):
+            raise ValueError("P23 effective length scale did not follow rate")
+        evidence.append({"rate": rate, "length_scale_multiplier": multiplier,
+                         "effective_length_scale": scale, "module_pcm_bytes": total,
+                         "dispatcher_pcm_bytes": sum(decoded), "dispatcher_frames": len(decoded),
+                         "pcm_duration_seconds": round(total / (22050 * 2), 6)})
+    if lines:
+        raise ValueError("P23 extra module activity after reset")
+    default, slow, fast, reset = [item["module_pcm_bytes"] for item in evidence]
+    # Piper duration can vary between repeated requests. Require strict
+    # direction for both default observations, not bit-identical durations.
+    if not fast < min(default, reset) <= max(default, reset) < slow:
+        raise ValueError("P23 PCM duration does not demonstrate slower/faster and reset")
+    return {"model_loads": 1, "module_requests": len(P23_RATES), "requests": evidence,
+            "duration_order_verified": True}
+
+
 class StreamTrace:
     """Bounded, change-only private stream observations, including refusals."""
 
@@ -603,9 +697,9 @@ def audible_cleanup(env, route, pid, trace, termination_error=None):
 
 
 def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False,
-            audio_sink=None, expected_audio_route=None):
+            audio_sink=None, expected_audio_route=None, rate_test=False):
     audible_test = audio_sink is not None
-    INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audible_test)) <= 1,
+    INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audible_test, rate_test)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
@@ -624,7 +718,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             module.chmod(0o700)
             config = root / "config/modules/qualification-piper.json"
             settings = {"verified_model": str(root / "model" / (INFERENCE.VOICE + ".onnx"))}
-            if pcm_test or interruption_test or async_interruption_test or audible_test:
+            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test:
                 engine = root / "piper_engine.py"
                 shutil.copyfile(ROOT / "roles/fedora_accessibility_speech/files/piper_engine.py", engine)
                 settings["engine"] = str(engine)
@@ -632,6 +726,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 settings["interruption_test"] = True
             if async_interruption_test or audible_test:
                 settings["async_interruption_test"] = True
+            if rate_test:
+                settings["rate_test"] = True
             config.write_text(json.dumps(settings))
             audio_config = 'AudioOutputMethod "alsa"\nAudioALSADevice "qualification_null"\n'
             if audible_test:
@@ -642,7 +738,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 trace = StreamTrace()
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             (root / "config/speechd.conf").write_text(
-                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test else 'LogLevel 4\n') +
+                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test else 'LogLevel 4\n') +
                 audio_config +
                 'AddModule "qualification-piper" "qualification_piper" "qualification-piper.json"\n'
                 'DefaultModule qualification-piper\n', encoding="ascii")
@@ -683,6 +779,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = interruption_query(endpoint, root)
                         evidence = interruption_evidence(root)
+                    elif rate_test:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = rate_query(endpoint)
+                        evidence = rate_evidence(root)
                     else:
                         speech = speak_query(endpoint) if pcm_test else None
                         evidence = pcm_evidence(root) if pcm_test else None
@@ -723,6 +823,15 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         "operator_audibility_confirmation_required": True,
                         "native_inference_preemption_tested": False, "audible_playback_tested": False,
                         "audible_interruption_tested": False, "activation_authorized": False}
+            if rate_test:
+                return {"passed": True, "modules": modules, "voices": voices,
+                        "model_verified": True, "scope": "private_alsa_null_speech_rate",
+                        "speech_requested": True, "audio_target": "private_alsa_null",
+                        "dispatcher_version": dispatcher_version, "speech": speech, "pcm": evidence,
+                        "speech_rate_protocol_tested": True, "rate_mapping": "2**(-rate/100)",
+                        "audible_playback_tested": False, "audible_interruption_tested": False,
+                        "rate_specific_interruption_tested": False,
+                        "activation_authorized": False}
             if async_interruption_test:
                 return {"passed": True, "modules": modules, "voices": voices,
                         "model_verified": True, "scope": "private_ungated_cooperative_cancellation",
@@ -817,6 +926,8 @@ if __name__ == "__main__":
     mode.add_argument("--pcm-test", action="store_true")
     mode.add_argument("--interruption-test", action="store_true")
     mode.add_argument("--async-interruption-test", action="store_true")
+    mode.add_argument("--rate-test", action="store_true",
+                      help="P23: isolated fixed speech rate and reset via ALSA null")
     mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
                       help="explicit audible playback on the previously discovered exact default sink")
     mode.add_argument("--audible-repeat-test", metavar="VERIFIED_SINK",
@@ -830,7 +941,8 @@ if __name__ == "__main__":
                 sys.exit(1)
         else:
             print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test,
-                                     args.async_interruption_test, args.audible_test), indent=2))
+                                     args.async_interruption_test, args.audible_test,
+                                     rate_test=args.rate_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))

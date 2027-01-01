@@ -5,6 +5,7 @@ Callers own model verification, playback and cancellation-event lifetime.
 """
 from threading import Lock
 from time import monotonic
+import math
 
 SAMPLE_RATE = 22050
 MAX_TEXT = 4096
@@ -20,7 +21,7 @@ class PersistentPiperEngine:
         self.voice = verified_voice
         self._lock = Lock()
 
-    def synthesize(self, text, consume, cancelled):
+    def synthesize(self, text, consume, cancelled, *, length_scale_multiplier=None):
         """Deliver PCM chunks synchronously; return cancelled/completed metrics.
 
         Cancellation is cooperative: an in-progress native inference call may
@@ -30,6 +31,19 @@ class PersistentPiperEngine:
         """
         if not isinstance(text, str) or not text.strip() or "\x00" in text or len(text) > MAX_TEXT:
             raise EngineError("invalid synthesis text")
+        length_scale = None
+        if length_scale_multiplier is not None:
+            if (type(length_scale_multiplier) not in (int, float)
+                    or not 0.5 <= length_scale_multiplier <= 2.0):
+                raise EngineError("invalid length scale multiplier")
+            # Use the verified voice's own configured default rather than
+            # assuming every model uses 1.0. Default mode is unchanged.
+            base = self.voice.config.length_scale
+            if type(base) not in (int, float) or not math.isfinite(base) or base <= 0:
+                raise EngineError("invalid verified voice length scale")
+            length_scale = base * length_scale_multiplier
+            if not math.isfinite(length_scale) or length_scale <= 0:
+                raise EngineError("invalid effective length scale")
         if not self._lock.acquire(blocking=False):
             raise EngineError("synthesizer busy")
         start = monotonic()
@@ -41,7 +55,14 @@ class PersistentPiperEngine:
             if cancelled():
                 outcome = "cancelled"
             else:
-                iterator = iter(self.voice.synthesize(text))
+                if length_scale_multiplier is None or length_scale_multiplier == 1:
+                    iterator = iter(self.voice.synthesize(text))
+                else:
+                    # Piper 1.4.2 accepts a per-call SynthesisConfig. Never
+                    # mutate the loaded model or its default configuration.
+                    from piper.config import SynthesisConfig
+                    iterator = iter(self.voice.synthesize(
+                        text, syn_config=SynthesisConfig(length_scale=length_scale)))
                 while True:
                     if cancelled():
                         outcome = "cancelled"
@@ -68,9 +89,12 @@ class PersistentPiperEngine:
                     total += len(data)
             if outcome == "completed" and not chunks:
                 raise EngineError("synthesis returned no PCM")
-            return {"outcome": outcome, "chunks": chunks, "pcm_bytes": total,
+            result = {"outcome": outcome, "chunks": chunks, "pcm_bytes": total,
                     "first_chunk_seconds": None if first is None else round(first, 3),
                     "elapsed_seconds": round(monotonic() - start, 3)}
+            if length_scale is not None:
+                result["length_scale"] = length_scale
+            return result
         finally:
             try:
                 if iterator is not None and hasattr(iterator, "close"):
