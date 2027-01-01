@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import select
+import struct
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ P20_LONG_TEXT = ("Cori is reading a longer qualification passage. "
 MAX_FRAME_BYTES = 10000
 P23_RATES = (0, -100, 100, 0)
 P24_RATES = (0, -100, 100, -100, 100, 0)
+P25_VOLUMES = (100, 0, -50, -100, 100)
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -188,6 +190,48 @@ def p23_speak(engine, emit, number, rate):
     reply("702 END")
 
 
+def p25_volume(settings):
+    raw = settings.get("volume")
+    if (set(settings) - P23_SET_KEYS or settings.get("rate") != "0"
+            or not isinstance(raw, str) or not re.fullmatch(r"-?[0-9]{1,3}", raw)):
+        raise ValueError("P25 missing or malformed volume or nondefault rate")
+    volume = int(raw)
+    if str(volume) != raw or not -100 <= volume <= 100:
+        raise ValueError("P25 invalid volume setting")
+    return volume
+
+
+def p25_speak(engine, emit, number, volume):
+    """Measure the actual native, little-endian PCM sent to the daemon."""
+    gain = (volume + 100) / 200.0
+    total = frames = 0
+    print(f"P25_START {number} {volume} {gain}", file=sys.stderr, flush=True)
+
+    def consume(pcm):
+        nonlocal total, frames
+        for offset in range(0, len(pcm), MAX_FRAME_BYTES):
+            piece = pcm[offset:offset + MAX_FRAME_BYTES]
+            if not piece or len(piece) % 2:
+                raise ValueError("P25 invalid PCM frame")
+            peak = energy = 0
+            for (sample,) in struct.iter_unpack("<h", piece):
+                peak = max(peak, abs(sample))
+                energy += sample * sample
+            emit(piece)
+            total += len(piece)
+            frames += 1
+            print(f"P25_FRAME {number} {len(piece)} {peak} {energy}",
+                  file=sys.stderr, flush=True)
+
+    result = engine.synthesize(PCM_TEST_TEXT, consume, lambda: False, volume_gain=gain)
+    if (result["outcome"] != "completed" or not frames or total != result["pcm_bytes"]
+            or result["volume_gain"] != gain):
+        raise ValueError("P25 incomplete synthesis, gain or PCM coverage")
+    print(f"P25_RESULT {number} {total} {frames} {result['volume_gain']}",
+          file=sys.stderr, flush=True)
+    reply("702 END")
+
+
 class AsyncQualification:
     """Independent command reader, single PCM writer, no test gate."""
 
@@ -311,7 +355,7 @@ class AsyncQualification:
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
-          rate_test=False, async_rate_test=False):
+          rate_test=False, async_rate_test=False, volume_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -319,9 +363,9 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     if voice.config.sample_rate != 22050:
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
-    if (interruption_test or async_interruption_test or rate_test or async_rate_test) and engine is None:
+    if (interruption_test or async_interruption_test or rate_test or async_rate_test or volume_test) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
-    if sum((interruption_test, async_interruption_test, rate_test, async_rate_test)) > 1:
+    if sum((interruption_test, async_interruption_test, rate_test, async_rate_test, volume_test)) > 1:
         raise ValueError("select one qualification mode")
     async_speech = (AsyncQualification(engine, emit, rate_mode=async_rate_test)
                     if async_interruption_test or async_rate_test else None)
@@ -330,6 +374,9 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
     if rate_test:
         print("P23_MODEL_LOADED", file=sys.stderr, flush=True)
+    if volume_test:
+        print("P25_MODEL_LOADED", file=sys.stderr, flush=True)
+    pending_volume = None
     pending_rate = None
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
@@ -359,7 +406,14 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             settings = parameters(stream)
-            if rate_test or async_rate_test:
+            if volume_test:
+                volume = p25_volume(settings)
+                if (number >= len(P25_VOLUMES) or pending_volume is not None
+                        or volume != P25_VOLUMES[number]):
+                    raise ValueError("P25 unexpected or duplicate per-request volume")
+                pending_volume = volume
+                print(f"P25_SET {number + 1} {volume}", file=sys.stderr, flush=True)
+            elif rate_test or async_rate_test:
                 rate = p23_rate(settings)
                 sequence = P24_RATES if async_rate_test else P23_RATES
                 n = async_speech.number if async_rate_test else number
@@ -386,6 +440,8 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
                 else:
                     async_speech.start(expected)
                 continue
+            if volume_test and pending_volume is None:
+                raise ValueError("P25 speech without fresh volume setting")
             if rate_test and pending_rate is None:
                 raise ValueError("P23 speech without fresh rate setting")
             reply("200 OK SPEAKING", "701 BEGIN")
@@ -393,6 +449,10 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             if interruption_test:
                 number += 1
                 p19_speak(engine, emit, stream, number, wait_stop)
+            elif volume_test:
+                number += 1
+                volume, pending_volume = pending_volume, None
+                p25_speak(engine, emit, number, volume)
             elif rate_test:
                 number += 1
                 rate, pending_rate = pending_rate, None
@@ -427,7 +487,8 @@ def main():
                                {"verified_model", "engine", "interruption_test"},
                                {"verified_model", "engine", "async_interruption_test"},
                                {"verified_model", "engine", "rate_test"},
-                               {"verified_model", "engine", "async_rate_test"}):
+                               {"verified_model", "engine", "async_rate_test"},
+                               {"verified_model", "engine", "volume_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -437,6 +498,8 @@ def main():
             raise ValueError("unexpected rate qualification selector")
         if "async_rate_test" in config and config["async_rate_test"] is not True:
             raise ValueError("unexpected asynchronous rate qualification selector")
+        if "volume_test" in config and config["volume_test"] is not True:
+            raise ValueError("unexpected volume qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -454,7 +517,8 @@ def main():
               interruption_test=config.get("interruption_test", False),
               async_interruption_test=config.get("async_interruption_test", False),
               rate_test=config.get("rate_test", False),
-              async_rate_test=config.get("async_rate_test", False))
+              async_rate_test=config.get("async_rate_test", False),
+              volume_test=config.get("volume_test", False))
     except EOFError:
         return 0
     except Exception as exc:

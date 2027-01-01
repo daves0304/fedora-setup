@@ -21,7 +21,8 @@ class PersistentPiperEngine:
         self.voice = verified_voice
         self._lock = Lock()
 
-    def synthesize(self, text, consume, cancelled, *, length_scale_multiplier=None):
+    def synthesize(self, text, consume, cancelled, *, length_scale_multiplier=None,
+                   volume_gain=None):
         """Deliver PCM chunks synchronously; return cancelled/completed metrics.
 
         Cancellation is cooperative: an in-progress native inference call may
@@ -44,6 +45,11 @@ class PersistentPiperEngine:
             length_scale = base * length_scale_multiplier
             if not math.isfinite(length_scale) or length_scale <= 0:
                 raise EngineError("invalid effective length scale")
+        # Native Piper 1.4.2 volume is a post-normalization gain. Only
+        # attenuation is qualified; never amplify beyond the default.
+        if volume_gain is not None and (type(volume_gain) not in (int, float)
+                                        or not 0.0 <= volume_gain <= 1.0):
+            raise EngineError("invalid volume gain")
         if not self._lock.acquire(blocking=False):
             raise EngineError("synthesizer busy")
         start = monotonic()
@@ -55,14 +61,19 @@ class PersistentPiperEngine:
             if cancelled():
                 outcome = "cancelled"
             else:
-                if length_scale_multiplier is None or length_scale_multiplier == 1:
+                settings = {}
+                if length_scale_multiplier not in (None, 1):
+                    settings["length_scale"] = length_scale
+                if volume_gain not in (None, 1):
+                    settings["volume"] = volume_gain
+                if not settings:
                     iterator = iter(self.voice.synthesize(text))
                 else:
                     # Piper 1.4.2 accepts a per-call SynthesisConfig. Never
                     # mutate the loaded model or its default configuration.
                     from piper.config import SynthesisConfig
                     iterator = iter(self.voice.synthesize(
-                        text, syn_config=SynthesisConfig(length_scale=length_scale)))
+                        text, syn_config=SynthesisConfig(**settings)))
                 while True:
                     if cancelled():
                         outcome = "cancelled"
@@ -94,6 +105,8 @@ class PersistentPiperEngine:
                     "elapsed_seconds": round(monotonic() - start, 3)}
             if length_scale is not None:
                 result["length_scale"] = length_scale
+            if volume_gain is not None:
+                result["volume_gain"] = volume_gain
             return result
         finally:
             try:

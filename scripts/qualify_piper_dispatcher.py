@@ -37,6 +37,7 @@ P22_BETWEEN_RUN_SECONDS = 3.0
 P22_INITIAL_LINK_BUDGET = 0.5
 P23_RATES = (0, -100, 100, 0)
 P24_RATES = (0, -100, 100, -100, 100, 0)
+P25_VOLUMES = (100, 0, -50, -100, 100)
 
 
 def load_local(name):
@@ -563,6 +564,130 @@ def rate_evidence(root):
             "duration_order_verified": True}
 
 
+def volume_query(endpoint, root=None, *, proc=None, env=None, route=None, trace=None):
+    """Strict fixed-text amplitude sequence on one private SSIP client."""
+    audible = proc is not None
+    context = (root, env, route, trace)
+    if (audible and any(item is None for item in context[:3])
+            or not audible and any(item is not None for item in context)):
+        raise ValueError("P25 inconsistent audio observation context")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(P19_TIMEOUT)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            probe = InterruptionProbe(client, stream)
+            probe.setup()
+            probe.send("SET SELF RATE 0")
+            if read_frame(stream) != (203, []):
+                raise ValueError("P25 default rate refused")
+            probe.send("GET RATE")
+            if read_frame(stream) != (251, ["0"]):
+                raise ValueError("P25 default rate readback mismatch")
+
+            def read_volume(expected):
+                probe.send("GET VOLUME")
+                if read_frame(stream) != (251, [str(expected)]):
+                    raise ValueError("P25 SSIP volume readback mismatch")
+
+            requests = []
+            for number, volume in enumerate(P25_VOLUMES, 1):
+                probe.send(f"SET SELF VOLUME {volume}")
+                if read_frame(stream) != (218, []):
+                    raise ValueError("P25 SSIP volume setting refused")
+                read_volume(volume)
+                if number == 1:
+                    for invalid, code in ((-101, 414), (101, 413)):
+                        probe.send(f"SET SELF VOLUME {invalid}")
+                        if read_frame(stream) != (code, []):
+                            raise ValueError("P25 out-of-range SSIP volume not refused")
+                        read_volume(volume)
+                message, early = probe.submit()
+                item = {"message_id": message, "volume": volume, "outcome": "completed"}
+                probe.lifecycle(message, early, (701,) if audible else (701, 702))
+                if audible:
+                    item["pulse_stream_index"] = wait_for_p21_stream(
+                        proc, root, env, route, number, trace=trace)
+                    probe.lifecycle(message, [], (702,))
+                requests.append(item)
+                if audible and number < len(P25_VOLUMES):
+                    time.sleep(P21_LISTEN_SECONDS)
+            probe.send("GET RATE")
+            if read_frame(stream) != (251, ["0"]):
+                raise ValueError("P25 rate changed during volume qualification")
+            client.settimeout(P19_QUIET_SECONDS)
+            try:
+                stream.peek(1)
+            except socket.timeout:
+                pass
+            else:
+                raise ValueError("P25 unexpected SSIP data or close after reset")
+            result = {"client_id": probe.client_id, "requests": requests, "rate": 0,
+                      "out_of_range_volumes_refused": [-101, 101],
+                      "post_reset_quiet_seconds": P19_QUIET_SECONDS}
+            if audible:
+                result["listening_gap_seconds"] = P21_LISTEN_SECONDS
+            return result
+
+
+def volume_evidence(root, audible=False):
+    """Native output peak/energy plus independent daemon PCM byte/frame coverage."""
+    module_log, daemon_log = read_p19_logs(root)
+    if audible:
+        require_pulse_backend(root, module_log, daemon_log)
+    lines = [line for line in module_log.splitlines() if line.startswith("P25_")]
+    groups = dispatcher_frame_groups(daemon_log)
+    if (not lines or lines.pop(0) != "P25_MODEL_LOADED" or len(groups) != len(P25_VOLUMES)
+            or "Opening audio failed:" in daemon_log
+            or "Discarding audio still coming from the synth" in daemon_log
+            or "QUALIFICATION_ERROR" in module_log or "FIXED_TEXT_REFUSED" in module_log):
+        raise ValueError("P25 unexpected model, audio or request count")
+    evidence = []
+    for number, (volume, decoded) in enumerate(zip(P25_VOLUMES, groups), 1):
+        gain = (volume + 100) / 200.0
+        if lines[:2] != [f"P25_SET {number} {volume}", f"P25_START {number} {volume} {gain}"]:
+            raise ValueError("P25 missing or incorrect per-request volume")
+        del lines[:2]
+        emitted = []
+        peak = energy = 0
+        while lines and (match := re.fullmatch(rf"P25_FRAME {number} (\d+) (\d+) (\d+)", lines[0])):
+            size, frame_peak, frame_energy = map(int, match.groups())
+            lines.pop(0)
+            if (not 0 < size <= P19_FRAME_BYTES or size % 2
+                    or not 0 <= frame_peak <= 32767
+                    or not frame_peak ** 2 <= frame_energy <= (size // 2) * frame_peak ** 2):
+                raise ValueError("P25 invalid PCM frame or amplitude evidence")
+            emitted.append(size)
+            peak = max(peak, frame_peak)
+            energy += frame_energy
+        match = re.fullmatch(rf"P25_RESULT {number} (\d+) (\d+) ([0-9.eE+-]+)",
+                             lines.pop(0) if lines else "")
+        total = sum(emitted)
+        if (match is None or not 0 < total <= 60 * 22050 * 2
+                or int(match[1]) != total or int(match[2]) != len(emitted)
+                or decoded != emitted or float(match[3]) != gain):
+            raise ValueError("P25 emitted and dispatcher PCM or applied gain evidence differs")
+        # Piper normalizes each non-silent sentence to unity before gain and
+        # truncating to int16. Peak therefore tests gain without comparing
+        # independently stochastic waveforms. Allow one quantization count.
+        if gain == 0:
+            if peak != 0 or energy != 0:
+                raise ValueError("P25 mute contains nonzero PCM")
+        elif abs(peak - int(32767 * gain)) > 1:
+            raise ValueError("P25 normalized PCM peak does not demonstrate selected gain")
+        evidence.append({"volume": volume, "volume_gain": gain, "module_pcm_bytes": total,
+                         "dispatcher_pcm_bytes": sum(decoded), "dispatcher_frames": len(decoded),
+                         "module_pcm_peak": peak, "module_pcm_rms": round(math.sqrt(energy / (total // 2)), 6),
+                         "module_pcm_sum_squares": energy})
+    if lines:
+        raise ValueError("P25 extra module activity after reset")
+    normal, half, quarter, muted, reset = [item["module_pcm_peak"] for item in evidence]
+    if not 0 == muted < quarter < half < min(normal, reset):
+        raise ValueError("P25 PCM peak order and restored unity not demonstrated")
+    return {"model_loads": 1, "module_requests": len(P25_VOLUMES), "requests": evidence,
+            "peak_order_verified": True, "mute_pcm_zero_verified": True,
+            "amplitude_observation": "module_emitted_signed_int16_pcm"}
+
+
 class StreamTrace:
     """Bounded, change-only private stream observations, including refusals."""
 
@@ -679,14 +804,18 @@ def audible_query(proc, endpoint, root, env, route, trace=None):
                     "post_recovery_quiet_seconds": P19_QUIET_SECONDS}
 
 
-def audible_evidence(root, rate_async=False):
-    module_log, daemon_log = read_p19_logs(root)
+def require_pulse_backend(root, module_log, daemon_log):
     launcher = read_p19_log(root, "launcher.log")
     if ("Using pulse audio output method" not in daemon_log + launcher
             or any(marker in daemon_log + launcher + module_log for marker in
                    ("Opening audio failed:", "pa_simple_new() failed", "Pulse ERROR:",
                     "Audio: pulse_play()", "Can't use pulse:"))):
         raise ValueError("P21 PulseAudio backend not confirmed or reported an audio error")
+
+
+def audible_evidence(root, rate_async=False):
+    module_log, daemon_log = read_p19_logs(root)
+    require_pulse_backend(root, module_log, daemon_log)
     return async_interruption_evidence(root, audible=True, rate_async=rate_async)
 
 
@@ -787,11 +916,13 @@ def audible_cleanup(env, route, pid, trace, termination_error=None):
 
 def qualify(candidate, pcm_test=False, interruption_test=False, async_interruption_test=False,
             audio_sink=None, expected_audio_route=None, rate_test=False,
-            rate_interruption_test=False, rate_audio_sink=None):
-    audible_test = audio_sink is not None or rate_audio_sink is not None
+            rate_interruption_test=False, rate_audio_sink=None, volume_test=False, volume_audio_sink=None):
+    audible_test = any(sink is not None for sink in (audio_sink, rate_audio_sink, volume_audio_sink))
     rate_async = rate_interruption_test or rate_audio_sink is not None
+    volume_mode = volume_test or volume_audio_sink is not None
     INFERENCE.require(sum((pcm_test, interruption_test, async_interruption_test, audio_sink is not None,
-                           rate_test, rate_interruption_test, rate_audio_sink is not None)) <= 1,
+                           rate_test, rate_interruption_test, rate_audio_sink is not None,
+                           volume_test, volume_audio_sink is not None)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
@@ -810,13 +941,15 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             module.chmod(0o700)
             config = root / "config/modules/qualification-piper.json"
             settings = {"verified_model": str(root / "model" / (INFERENCE.VOICE + ".onnx"))}
-            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async:
+            if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode:
                 engine = root / "piper_engine.py"
                 shutil.copyfile(ROOT / "roles/fedora_accessibility_speech/files/piper_engine.py", engine)
                 settings["engine"] = str(engine)
             if interruption_test:
                 settings["interruption_test"] = True
-            if rate_async:
+            if volume_mode:
+                settings["volume_test"] = True
+            elif rate_async:
                 settings["async_rate_test"] = True
             elif async_interruption_test or audible_test:
                 settings["async_interruption_test"] = True
@@ -827,13 +960,14 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             if audible_test:
                 pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
                 route = AUDIO_ROUTE.route_snapshot(pulse_env,
+                                                   volume_audio_sink if volume_mode else
                                                    rate_audio_sink if rate_async else audio_sink)
                 INFERENCE.require(expected_audio_route is None or route == expected_audio_route,
                                   "Audio route changed between audible qualification runs")
                 trace = StreamTrace()
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             (root / "config/speechd.conf").write_text(
-                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async else 'LogLevel 4\n') +
+                ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode else 'LogLevel 4\n') +
                 audio_config +
                 'AddModule "qualification-piper" "qualification_piper" "qualification-piper.json"\n'
                 'DefaultModule qualification-piper\n', encoding="ascii")
@@ -864,13 +998,21 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
                     if audible_test:
                         dispatcher_version = require_p19_dispatcher(root)
-                        if rate_async:
+                        if volume_mode:
+                            speech = volume_query(endpoint, root, proc=proc,
+                                                  env=pulse_env, route=route, trace=trace)
+                            evidence = volume_evidence(root, audible=True)
+                        elif rate_async:
                             speech = rate_interruption_query(endpoint, root, proc=proc,
                                                              env=pulse_env, route=route, trace=trace)
                             evidence = audible_evidence(root, rate_async=True)
                         else:
                             speech = audible_query(proc, endpoint, root, pulse_env, route, trace=trace)
                             evidence = audible_evidence(root)
+                    elif volume_mode:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = volume_query(endpoint)
+                        evidence = volume_evidence(root)
                     elif rate_async:
                         dispatcher_version = require_p19_dispatcher(root)
                         speech = rate_interruption_query(endpoint, root)
@@ -914,6 +1056,24 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                             diagnostics["audio_cleanup"] = cleanup
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure) or type(failure).__name__, code, diagnostics)
+            if volume_mode:
+                result = {"passed": True, "modules": modules, "voices": voices,
+                          "model_verified": True,
+                          "scope": ("private_explicit_pulse_speech_volume" if audible_test
+                                    else "private_alsa_null_speech_volume"),
+                          "speech_requested": True,
+                          "audio_target": "explicit_user_pulse_sink" if audible_test else "private_alsa_null",
+                          "dispatcher_version": dispatcher_version, "speech": speech, "pcm": evidence,
+                          "speech_volume_protocol_tested": True,
+                          "volume_mapping": "(volume+100)/200",
+                          "audible_playback_tested": False, "audible_interruption_tested": False,
+                          "volume_specific_interruption_tested": False, "activation_authorized": False}
+                if audible_test:
+                    result.update(audio_route=route, private_playback_stream_verified=True,
+                                  audio_route_unchanged_at_readback=True, private_playback_stream_removed=True,
+                                  private_audio_stream_trace=trace.evidence(), audio_cleanup=cleanup,
+                                  operator_audibility_confirmation_required=True)
+                return result
             if audible_test:
                 return {"passed": True, "modules": modules, "voices": voices,
                         "model_verified": True, "scope": ("private_explicit_pulse_rate_interruption"
@@ -1049,6 +1209,10 @@ if __name__ == "__main__":
                       help="P24: isolated rate changes, cancellation and recovery via ALSA null")
     mode.add_argument("--rate-audible-test", metavar="VERIFIED_SINK",
                       help="P24: explicit audible rate changes and cancellation on exact default sink")
+    mode.add_argument("--volume-test", action="store_true",
+                      help="P25: isolated native speech gain, mute and reset via ALSA null")
+    mode.add_argument("--volume-audible-test", metavar="VERIFIED_SINK",
+                      help="P25: explicit audible volume comparison on exact default sink")
     mode.add_argument("--audible-test", metavar="VERIFIED_SINK",
                       help="explicit audible playback on the previously discovered exact default sink")
     mode.add_argument("--audible-repeat-test", metavar="VERIFIED_SINK",
@@ -1064,7 +1228,8 @@ if __name__ == "__main__":
             print(json.dumps(qualify(args.candidate, args.pcm_test, args.interruption_test,
                                      args.async_interruption_test, args.audible_test,
                                      rate_test=args.rate_test, rate_interruption_test=args.rate_interruption_test,
-                                     rate_audio_sink=args.rate_audible_test), indent=2))
+                                     rate_audio_sink=args.rate_audible_test, volume_test=args.volume_test,
+                                     volume_audio_sink=args.volume_audible_test), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))
