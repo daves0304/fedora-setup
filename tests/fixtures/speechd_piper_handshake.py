@@ -31,6 +31,15 @@ P27_EVENTS = (("CHAR", "a", "ay"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
               ("CHAR", "é", "ee acute"), ("KEY", "enter", "enter"),
               ("KEY", "backspace", "backspace"), ("KEY", "left", "left arrow"),
               ("KEY", "shift_a", "shift ay"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
+# Explicit fixed comparison only; do not change the P27 mapping above.
+P27_COMPARE_GROUPS = (("reference", "CHAR", "a", "ay"),
+                      ("original", "KEY", "shift_a", "shift ay"),
+                      ("literal", "KEY", "shift_a", "shift A"),
+                      ("explicit_letter", "KEY", "shift_a", "shift, letter A"),
+                      ("alpha_context", "KEY", "shift_a", "shift A as in alpha"))
+P27_COMPARE_REPEATS = 3
+P27_COMPARE_EVENTS = tuple(group[1:] for group in P27_COMPARE_GROUPS
+                           for _ in range(P27_COMPARE_REPEATS)) + (P27_EVENTS[-1],)
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -447,7 +456,7 @@ class AsyncQualification:
 
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
-          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False, echo_test=False):
+          rate_test=False, async_rate_test=False, volume_test=False, combined_test=False, echo_test=False, echo_compare_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -456,7 +465,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
     modes = (interruption_test, async_interruption_test, rate_test, async_rate_test,
-             volume_test, combined_test, echo_test)
+             volume_test, combined_test, echo_test, echo_compare_test)
     if any(modes) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
     if sum(modes) > 1:
@@ -475,8 +484,11 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
     pending_rate = None
     pending_combined = None
     pending_echo = False
-    if echo_test:
-        print("P27_MODEL_LOADED", file=sys.stderr, flush=True)
+    echo_mode = echo_test or echo_compare_test
+    echo_events = P27_COMPARE_EVENTS if echo_compare_test else P27_EVENTS
+    if echo_mode:
+        print("P27_COMPARE_MODEL_LOADED" if echo_compare_test else "P27_MODEL_LOADED",
+              file=sys.stderr, flush=True)
     server_audio = False
     reply("299-Verified qualification model loaded", "299 OK LOADED SUCCESSFULLY")
     while True:
@@ -505,9 +517,9 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             settings = parameters(stream)
-            if echo_test:
+            if echo_mode:
                 p27_defaults(settings)
-                if number >= len(P27_EVENTS) or pending_echo:
+                if number >= len(echo_events) or pending_echo:
                     raise ValueError("P27 unexpected or duplicate per-request settings")
                 pending_echo = True
                 print(f"P27_SET {number + 1} 0 100 en-gb", file=sys.stderr, flush=True)
@@ -537,10 +549,10 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             else:
                 print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
             reply("203 OK SETTINGS RECEIVED")
-        elif echo_test and command in ("CHAR", "KEY", "SPEAK") and engine is not None and server_audio:
-            if not pending_echo or number >= len(P27_EVENTS):
+        elif echo_mode and command in ("CHAR", "KEY", "SPEAK") and engine is not None and server_audio:
+            if not pending_echo or number >= len(echo_events):
                 raise ValueError("P27 echo without fresh settings or extra request")
-            event = P27_EVENTS[number]
+            event = echo_events[number]
             if command != event[0]:
                 reply("301 ERROR CANT SPEAK")
                 raise ValueError("P27 unexpected echo command")
@@ -598,7 +610,7 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
                 reply("702 END")
         elif command == "STOP" and async_speech:
             async_speech.stop()
-        elif command == "STOP" and (interruption_test or echo_test):
+        elif command == "STOP" and (interruption_test or echo_mode):
             # Idle STOP, including daemon shutdown, has no asynchronous event.
             pass
         elif command == "QUIT":
@@ -623,7 +635,8 @@ def main():
                                {"verified_model", "engine", "async_rate_test"},
                                {"verified_model", "engine", "volume_test"},
                                {"verified_model", "engine", "combined_test"},
-                               {"verified_model", "engine", "echo_test"}):
+                               {"verified_model", "engine", "echo_test"},
+                               {"verified_model", "engine", "echo_compare_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -639,6 +652,8 @@ def main():
             raise ValueError("unexpected combined qualification selector")
         if "echo_test" in config and config["echo_test"] is not True:
             raise ValueError("unexpected echo qualification selector")
+        if "echo_compare_test" in config and config["echo_compare_test"] is not True:
+            raise ValueError("unexpected echo comparison qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -659,7 +674,8 @@ def main():
               async_rate_test=config.get("async_rate_test", False),
               volume_test=config.get("volume_test", False),
               combined_test=config.get("combined_test", False),
-              echo_test=config.get("echo_test", False))
+              echo_test=config.get("echo_test", False),
+              echo_compare_test=config.get("echo_compare_test", False))
     except EOFError:
         return 0
     except Exception as exc:
