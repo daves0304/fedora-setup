@@ -26,12 +26,13 @@ P25_VOLUMES = (100, 0, -50, -100, 100)
 P26_SETTINGS = ((0, 100), (-100, 0), (100, -50), (-100, 0),
                 (100, 100), (0, -100), (0, 100))
 # Fixed qualification vocabulary, not a general character/key-name lexicon.
-P27_EVENTS = (("CHAR", "a", "ay"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
+# Cori qualification-only mapping; not a universal pronunciation profile.
+P27_EVENTS = (("CHAR", "a", "A"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
               ("CHAR", "space", "space"), ("CHAR", ".", "full stop"),
               ("CHAR", "é", "ee acute"), ("KEY", "enter", "enter"),
               ("KEY", "backspace", "backspace"), ("KEY", "left", "left arrow"),
-              ("KEY", "shift_a", "shift ay"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
-# Explicit fixed comparison only; do not change the P27 mapping above.
+              ("KEY", "shift_a", "shift A"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
+# Preserve historical comparison candidates independently of the corrected P27 mapping.
 P27_COMPARE_GROUPS = (("reference", "CHAR", "a", "ay"),
                       ("original", "KEY", "shift_a", "shift ay"),
                       ("literal", "KEY", "shift_a", "shift A"),

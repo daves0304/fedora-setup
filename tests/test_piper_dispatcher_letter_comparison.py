@@ -28,12 +28,14 @@ def commands(events=EVENTS):
 
 
 class LetterModuleTests(unittest.TestCase):
-    def test_exact_scenario_and_unchanged_earlier_scenarios(self):
+    def test_exact_scenario_and_distinct_current_mapping(self):
         self.assertEqual(MODULE.P27_LETTER_EVENTS, EVENTS)
         self.assertEqual(PROBE.P27_LETTER_EVENTS, EVENTS)
         self.assertEqual(PROBE.P27_LETTER_CASES, CASES)
         self.assertEqual(MODULE.P27_EVENTS, echo.EVENTS)
         self.assertEqual(PROBE.P27_EVENTS, echo.EVENTS)
+        self.assertEqual(PROBE.P27_EVENTS[0], ("CHAR", "a", "A"))
+        self.assertEqual(PROBE.P27_EVENTS[9], ("KEY", "shift_a", "shift A"))
         self.assertEqual(MODULE.P27_COMPARE_EVENTS, shift.EVENTS)
         self.assertEqual(PROBE.P27_COMPARE_EVENTS, shift.EVENTS)
 
@@ -216,7 +218,7 @@ class LetterIntegrationTests(unittest.TestCase):
                 conf = (root / "config/speechd.conf").read_text()
                 self.assertIn('SymbolsPreproc "none"', conf)
                 self.assertTrue(result["pronunciation_comparison_only"])
-                self.assertFalse(result["original_mapping_changed"])
+                self.assertFalse(result["comparison_changes_mapping"])
                 self.assertTrue(result["operator_choice_required"])
                 self.assertFalse(result["audible_playback_tested"])
                 self.assertFalse(result["activation_authorized"])

@@ -41,13 +41,14 @@ P25_VOLUMES = (100, 0, -50, -100, 100)
 P26_SETTINGS = ((0, 100), (-100, 0), (100, -50), (-100, 0),
                 (100, 100), (0, -100), (0, 100))
 
-P27_EVENTS = (("CHAR", "a", "ay"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
+# Cori qualification-only mapping; not a universal pronunciation profile.
+P27_EVENTS = (("CHAR", "a", "A"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
               ("CHAR", "space", "space"), ("CHAR", ".", "full stop"),
               ("CHAR", "é", "ee acute"), ("KEY", "enter", "enter"),
               ("KEY", "backspace", "backspace"), ("KEY", "left", "left arrow"),
-              ("KEY", "shift_a", "shift ay"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
+              ("KEY", "shift_a", "shift A"), ("SPEAK", PCM_TEST_TEXT, PCM_TEST_TEXT))
 
-# Explicit comparison only; no selected mapping or operator judgment is inferred.
+# Preserve historical comparison candidates; comparison runs never change the current mapping.
 P27_COMPARE_GROUPS = (("reference", "CHAR", "a", "ay"),
                       ("original", "KEY", "shift_a", "shift ay"),
                       ("literal", "KEY", "shift_a", "shift A"),
@@ -1421,7 +1422,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     subject = "letter_a" if standalone_comparison else "shift"
                     result.update(scope=f"{audio_scope}_{subject}_pronunciation_comparison",
                                   pronunciation_comparison_only=True,
-                                  original_mapping_changed=False, operator_choice_required=True)
+                                  comparison_changes_mapping=False, operator_choice_required=True)
                 if audible_test:
                     result.update(audio_route=route, private_playback_stream_verified=True,
                                   audio_route_unchanged_at_readback=True, private_playback_stream_removed=True,

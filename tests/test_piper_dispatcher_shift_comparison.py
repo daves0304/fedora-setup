@@ -29,12 +29,14 @@ def commands(events=EVENTS):
 
 
 class ComparisonModuleTests(unittest.TestCase):
-    def test_distinct_order_and_original_mapping_unchanged(self):
+    def test_distinct_historical_comparison_and_corrected_current_mapping(self):
         self.assertEqual(MODULE.P27_COMPARE_EVENTS, EVENTS)
         self.assertEqual(PROBE.P27_COMPARE_EVENTS, EVENTS)
         self.assertEqual(PROBE.P27_COMPARE_CASES, CASES)
         self.assertEqual(MODULE.P27_EVENTS, echo.EVENTS)
         self.assertEqual(PROBE.P27_EVENTS, echo.EVENTS)
+        self.assertEqual(PROBE.P27_EVENTS[0], ("CHAR", "a", "A"))
+        self.assertEqual(PROBE.P27_EVENTS[9], ("KEY", "shift_a", "shift A"))
 
     def test_one_model_exact_native_fake_pcm_and_comparison_evidence(self):
         voice, out, log = echo.EchoVoice(), io.StringIO(), io.StringIO()
@@ -203,7 +205,7 @@ class ComparisonIntegrationTests(unittest.TestCase):
                 conf = (root / "config/speechd.conf").read_text()
                 self.assertIn('SymbolsPreproc "none"', conf)
                 self.assertTrue(result["pronunciation_comparison_only"])
-                self.assertFalse(result["original_mapping_changed"])
+                self.assertFalse(result["comparison_changes_mapping"])
                 self.assertTrue(result["operator_choice_required"])
                 self.assertFalse(result["audible_playback_tested"])
                 self.assertFalse(result["activation_authorized"])

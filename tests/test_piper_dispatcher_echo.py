@@ -15,11 +15,11 @@ from test_piper_engine import MODULE as ENGINE
 import test_piper_dispatcher_rate_interruption as rate_helpers
 import test_piper_dispatcher_reliability as reliability
 
-EVENTS = (("CHAR", "a", "ay"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
+EVENTS = (("CHAR", "a", "A"), ("CHAR", "b", "bee"), ("CHAR", "7", "seven"),
           ("CHAR", "space", "space"), ("CHAR", ".", "full stop"),
           ("CHAR", "é", "ee acute"), ("KEY", "enter", "enter"),
           ("KEY", "backspace", "backspace"), ("KEY", "left", "left arrow"),
-          ("KEY", "shift_a", "shift ay"), ("SPEAK", "Cori qualification", "Cori qualification"))
+          ("KEY", "shift_a", "shift A"), ("SPEAK", "Cori qualification", "Cori qualification"))
 
 
 class EchoVoice:
@@ -174,7 +174,10 @@ class EchoEvidenceTests(unittest.TestCase):
 
     def test_refuse_wrong_mapping_amplitude_timing_and_extra_module_activity(self):
         module, daemon = self.specimen()
-        for bad in (module.replace("P27_START 1 CHAR 'a' 'ay'", "P27_START 1 CHAR 'a' 'bee'"),
+        for bad in (module.replace("P27_START 1 CHAR 'a' 'A'", "P27_START 1 CHAR 'a' 'bee'"),
+                    module.replace("P27_START 1 CHAR 'a' 'A'", "P27_START 1 CHAR 'a' 'ay'"),
+                    module.replace("P27_START 10 KEY 'shift_a' 'shift A'",
+                                   "P27_START 10 KEY 'shift_a' 'shift ay'"),
                     module.replace("P27_SET 1 0 100 en-gb", "P27_SET 1 0 100 en-us"),
                     module.replace("P27_FRAME 1 10000 32767 107367628900", "P27_FRAME 1 10000 0 0")
                           .replace("P27_FRAME 1 2000 32767 10736762890", "P27_FRAME 1 2000 0 0"),
