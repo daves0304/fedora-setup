@@ -4,17 +4,19 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from test_piper_dispatcher_handshake import PROBE
-from test_piper_audio_route import ROUTE, SINK, STREAM, ENV
+from test_piper_audio_route import ROUTE, SINK, STREAM, ENV, SERVER, SINK_INFO
 from test_piper_dispatcher_interruption import daemon_group
 
 EXPECTED_ROUTE = {"sink_name": SINK, "sink_index": 42, "sink_muted": False,
                   "sink_volume_raw": {"front-left": 32768, "front-right": 32768}}
+PENDING = {**STREAM, "sink": ROUTE.INVALID_PULSE_INDEX, "volume": {"mono": {"value": 0}}}
 
 
 class StreamDiagnosticTests(unittest.TestCase):
@@ -121,6 +123,166 @@ class StreamDiagnosticTests(unittest.TestCase):
         self.assertEqual(record["stage"], "await_playback")
         self.assertEqual(record["request_number"], 1)
         self.assertEqual(record["streams"][0]["sink_index"], 43)
+
+
+class InitialLinkageTests(unittest.TestCase):
+    def read(self, items, *, allow=False):
+        with patch.object(ROUTE, "pactl_json", return_value=items):
+            return ROUTE.require_stream(ENV, EXPECTED_ROUTE, 1234, allow_initial_pending=allow)
+
+    def test_only_exact_pending_signature_and_only_explicit_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "unexpected sink"):
+            self.read([PENDING])  # Includes the strict pre-cancel check.
+        self.assertEqual(self.read([PENDING], allow=True), ROUTE.PendingPlaybackLink(8))
+        for change in ({"sink": 43}, {"sink": -1}, {"sink": "4294967295"},
+                       {"mute": True}, {"mute": 0}, {"mute": None},
+                       {"corked": True}, {"corked": 0}, {"corked": None},
+                       {"index": True}, {"index": -1}, {"index": ROUTE.INVALID_PULSE_INDEX},
+                       {"sample_specification": "s16le 1ch 44100Hz"},
+                       {"sample_specification": None}, {"volume": None},
+                       {"volume": {"mono": {"value": False}}},
+                       {"volume": {"mono": {"value": 1}}},
+                       {"volume": {"mono": {"value": 65537}}},
+                       {"volume": {"front-left": {"value": 0}}},
+                       {"volume": {"mono": {"value": 0}, "front-left": {"value": 0}}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.read([{**PENDING, **change}], allow=True)
+        for key in ("sink", "mute", "corked", "index", "sample_specification", "volume"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                self.read([{k: v for k, v in PENDING.items() if k != key}], allow=True)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.read([PENDING, STREAM], allow=True)
+        unrelated = {**PENDING, "properties": {"application.process.id": "999",
+                                               "application.name": "unrelated"}}
+        self.assertIsNone(self.read([unrelated], allow=True))
+        self.assertEqual(self.read([STREAM], allow=True), 8)
+
+    def test_invalid_index_never_verifies_as_expected_sink_or_stream(self):
+        with patch.object(ROUTE, "pactl_json", side_effect=[
+                SERVER, [{**SINK_INFO, "index": ROUTE.INVALID_PULSE_INDEX}]]):
+            with self.assertRaisesRegex(ValueError, "Sink index unavailable"):
+                ROUTE.route_snapshot(ENV, SINK)
+        with self.assertRaisesRegex(ValueError, "playback stream index unavailable"):
+            self.read([{**STREAM, "index": ROUTE.INVALID_PULSE_INDEX}], allow=True)
+        with patch.object(ROUTE, "pactl_json", return_value=[PENDING]):
+            with self.assertRaisesRegex(ValueError, "unexpected sink"):
+                ROUTE.require_stream(ENV, {**EXPECTED_ROUTE, "sink_index": ROUTE.INVALID_PULSE_INDEX}, 1234)
+
+    def test_query_timeout_reaches_actual_read_only_subprocess(self):
+        with tempfile.TemporaryDirectory() as temp:
+            executable = Path(temp) / "pactl"
+            executable.touch()
+            with patch.object(ROUTE, "PACTL", executable), \
+                    patch.object(ROUTE.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout=json.dumps([PENDING]).encode())) as run:
+                result = ROUTE.require_stream(ENV, EXPECTED_ROUTE, 1234,
+                                              allow_initial_pending=True, timeout=0.12)
+            self.assertEqual(result, ROUTE.PendingPlaybackLink(8))
+            self.assertEqual(run.call_args.args[0], [str(executable), "--format=json", "list", "sink-inputs"])
+            self.assertEqual(run.call_args.kwargs["timeout"], 0.12)
+
+    @contextlib.contextmanager
+    def clocked(self, samples, number=1, delays=()):
+        """Run real observer and validators on deterministic time and pactl samples."""
+        clock = SimpleNamespace(now=0.0, sleeps=[], calls=[])
+        observations = iter(samples)
+        query_delays = iter(delays)
+
+        def sleep(seconds):
+            clock.sleeps.append(seconds)
+            clock.now += seconds
+
+        def query(env, *command, timeout):
+            self.assertEqual(command, ("list", "sink-inputs"))
+            clock.calls.append((clock.now, timeout))
+            clock.now += next(query_delays, 0)
+            sample = next(observations)
+            if isinstance(sample, BaseException):
+                raise sample
+            return sample
+
+        process = SimpleNamespace(pid=1234, poll=lambda: None)
+        with patch.object(PROBE.time, "monotonic", side_effect=lambda: clock.now), \
+                patch.object(PROBE.time, "sleep", side_effect=sleep), \
+                patch.object(PROBE, "read_p19_logs",
+                             return_value=["", daemon_group([10000]) * number]), \
+                patch.object(ROUTE, "pactl_json", side_effect=query):
+            trace = PROBE.StreamTrace()
+            def run():
+                return PROBE.wait_for_p21_stream(process, Path("unused"), ENV, EXPECTED_ROUTE, number, trace)
+            yield run, clock, trace
+
+    def test_pending_to_verified_returns_immediately_with_measured_trace(self):
+        with self.clocked([[PENDING], [PENDING], [STREAM]]) as (run, clock, trace):
+            self.assertEqual(run(), 8)
+            self.assertAlmostEqual(clock.now, 0.04)
+            self.assertEqual(clock.sleeps, [0.02, 0.02])
+            self.assertAlmostEqual(clock.calls[1][1], 0.48)
+            self.assertAlmostEqual(clock.calls[2][1], 0.46)
+            evidence = trace.evidence()
+            self.assertEqual(evidence["initial_pending_link_budget_seconds"], 0.5)
+            self.assertEqual([r["observation"]["streams"][0]["sink_index"] for r in evidence["records"]],
+                             [ROUTE.INVALID_PULSE_INDEX, 42])
+            self.assertEqual(evidence["records"][0]["samples"], 2)
+            self.assertAlmostEqual(evidence["records"][1]["first_seconds"], 0.04)
+
+    def test_valid_first_observation_no_wait(self):
+        with self.clocked([[STREAM]]) as (run, clock, trace):
+            self.assertEqual(run(), 8)
+            self.assertEqual(clock.sleeps, [])
+            self.assertEqual(len(clock.calls), 1)
+
+    def test_pending_expires_without_reset_or_retry(self):
+        with self.clocked([[PENDING]] * 30) as (run, clock, trace):
+            with self.assertRaisesRegex(ValueError, "did not resolve"):
+                run()
+            self.assertAlmostEqual(clock.now, 0.5)
+            self.assertTrue(all(start + timeout <= 0.500001
+                                for start, timeout in clock.calls[1:]))
+            self.assertEqual(len(trace.evidence()["records"]), 1)
+            self.assertGreater(len(clock.calls), 1)
+
+    def test_pending_budget_never_extends_overall_deadline(self):
+        # Start the original 5 s deadline before the first slow readback.
+        with patch.object(PROBE, "P19_TIMEOUT", 0.06):
+            with self.clocked([[PENDING]] * 5, delays=[0.05]) as (run, clock, trace):
+                with self.assertRaisesRegex(ValueError, "did not resolve"):
+                    run()
+                self.assertAlmostEqual(clock.now, 0.06)
+                self.assertEqual(len(clock.calls), 1)
+
+    def test_no_late_valid_pass_and_query_timeout_propagates(self):
+        with self.clocked([[PENDING], [STREAM]], delays=[0, 0.49]) as (run, clock, trace):
+            with self.assertRaisesRegex(ValueError, "did not resolve"):
+                run()
+            self.assertEqual(len(clock.calls), 2)
+        with self.clocked([[PENDING], subprocess.TimeoutExpired("pactl", 0.48)]) as (run, clock, trace):
+            with self.assertRaisesRegex(ValueError, "linkage query timed out"):
+                run()
+            self.assertEqual(len(clock.calls), 2)
+
+    def test_pending_does_not_mask_unsafe_or_changed_observations(self):
+        for items, error in (([{**STREAM, "sink": 43}], "unexpected sink"),
+                             ([{**STREAM, "mute": True}], "stream muted"),
+                             ([{**STREAM, "volume": {"mono": {"value": 0}}}], "volume is zero"),
+                             ([{**PENDING, "index": 9}], "identity changed"),
+                             ([{**STREAM, "index": 9}], "disappeared or changed"),
+                             ([{**STREAM, "corked": True}], "disappeared or changed"),
+                             ([], "disappeared or changed"),
+                             ([PENDING, STREAM], "Ambiguous")):
+            with self.subTest(items=items), self.clocked([[PENDING], items]) as (run, clock, trace):
+                with self.assertRaisesRegex(ValueError, error):
+                    run()
+                self.assertEqual(len(clock.calls), 2)
+                self.assertAlmostEqual(clock.now, 0.02)
+
+    def test_no_pending_grace_after_first_verified_request(self):
+        for number in (2, 3):
+            with self.subTest(number=number), self.clocked([[PENDING]], number) as (run, clock, trace):
+                with self.assertRaisesRegex(ValueError, "unexpected sink"):
+                    run()
+                self.assertEqual(clock.sleeps, [])
+                self.assertEqual(len(clock.calls), 1)
 
 
 class CleanupTests(unittest.TestCase):

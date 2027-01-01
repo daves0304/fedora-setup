@@ -8,11 +8,13 @@ import stat
 import subprocess
 import tempfile
 import time
+from typing import NamedTuple
 
 PACTL = Path("/usr/bin/pactl")
 SYSTEMCTL = Path("/usr/bin/systemctl")
 MAX_VOLUME = 65536  # PulseAudio 100%, never increase a user's volume.
 MAX_JSON = 1024 * 1024
+INVALID_PULSE_INDEX = 0xffffffff  # SPA_ID_INVALID / PA_INVALID_INDEX
 SINK_NAME = re.compile(r"alsa_output\.[A-Za-z0-9_.:-]{1,200}\Z")
 
 
@@ -66,12 +68,12 @@ def private_pulse_environment(root, endpoint):
             "PULSE_SERVER": "unix:" + str(endpoint), "PULSE_CLIENTCONFIG": str(config)}
 
 
-def pactl_json(env, *command):
+def pactl_json(env, *command, timeout=3):
     require(command in (("info",), ("list", "sinks"), ("list", "sink-inputs")),
             "Only reviewed read-only pactl commands permitted")
     require(PACTL.is_file(), "pactl unavailable; no package changes authorized")
     result = subprocess.run([str(PACTL), "--format=json", *command], env=env,
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     require(result.returncode == 0, "Read-only PulseAudio query refused or unavailable")
     require(len(result.stdout) <= MAX_JSON, "PulseAudio response exceeds diagnostic bound")
     return json.loads(result.stdout)
@@ -110,7 +112,8 @@ def route_snapshot(env, expected_sink=None):
     properties = sink.get("properties")
     require(isinstance(properties, dict) and properties.get("device.api") == "alsa",
             "Default sink is not a verified ALSA-backed PipeWire output")
-    require(type(sink.get("index")) is int and sink["index"] >= 0 and sink.get("mute") is False,
+    require(type(sink.get("index")) is int and 0 <= sink["index"] < INVALID_PULSE_INDEX
+            and sink.get("mute") is False,
             "Sink index unavailable or output muted; do not change it for this test")
     volume = volume_values(sink.get("volume"))
     return {"server_name": info["server_name"], "sink_name": name, "sink_index": sink["index"],
@@ -119,8 +122,8 @@ def route_snapshot(env, expected_sink=None):
                                     for channel, value in volume.items()}}
 
 
-def private_streams(env, pid):
-    inputs = pactl_json(env, "list", "sink-inputs")
+def private_streams(env, pid, timeout=3):
+    inputs = pactl_json(env, "list", "sink-inputs", timeout=timeout)
     require(isinstance(inputs, list) and all(isinstance(s, dict) for s in inputs),
             "Invalid PulseAudio playback-stream readback")
     matches = []
@@ -172,8 +175,24 @@ def report_streams(matches, observe, expected_sink_index=None):
                  "streams": [stream_snapshot(item) for item in matches[:2]]})
 
 
-def require_stream(env, route, pid, observe=None):
-    matches = private_streams(env, pid)
+class PendingPlaybackLink(NamedTuple):
+    stream_index: int
+
+
+def initial_pending_link(item):
+    """Only the exact unlinked, zero-volume opening signature observed in P22."""
+    volume = item.get("volume")
+    return (type(item.get("sink")) is int and item["sink"] == INVALID_PULSE_INDEX
+            and type(item.get("index")) is int and 0 <= item["index"] < INVALID_PULSE_INDEX
+            and item.get("mute") is False and item.get("corked") is False
+            and item.get("sample_specification") == "s16le 1ch 22050Hz"
+            and isinstance(volume, dict) and set(volume) == {"mono"}
+            and isinstance(volume["mono"], dict)
+            and type(volume["mono"].get("value")) is int and volume["mono"]["value"] == 0)
+
+
+def require_stream(env, route, pid, observe=None, *, allow_initial_pending=False, timeout=3):
+    matches = private_streams(env, pid, timeout=timeout)
     report_streams(matches, observe, route["sink_index"])
     # The backend reconnects on sample format change; a stream not yet present
     # or still corked may be observed again, but a wrong route is never accepted.
@@ -181,15 +200,20 @@ def require_stream(env, route, pid, observe=None):
     if not matches:
         return None
     item = matches[0]
-    require(type(item.get("sink")) is int and item["sink"] >= 0,
+    # This is an intermediate observation, never a verified stream index.
+    # Only the first request's startup observer can opt in.
+    if allow_initial_pending and initial_pending_link(item):
+        return PendingPlaybackLink(item["index"])
+    require(type(item.get("sink")) is int and 0 <= item["sink"] <= INVALID_PULSE_INDEX,
             "Private stream sink index unavailable or invalid")
-    require(item["sink"] == route["sink_index"], "Private stream on unexpected sink")
+    require(item["sink"] != INVALID_PULSE_INDEX and item["sink"] == route["sink_index"],
+            "Private stream on unexpected sink")
     require(type(item.get("mute")) is bool, "Private stream mute readback unavailable or invalid")
     require(item["mute"] is False, "Private stream muted")
     volume_values(item.get("volume"))
     if item.get("corked") is not False or item.get("sample_specification") != "s16le 1ch 22050Hz":
         return None
-    require(type(item.get("index")) is int and item["index"] >= 0,
+    require(type(item.get("index")) is int and 0 <= item["index"] < INVALID_PULSE_INDEX,
             "Private playback stream index unavailable")
     return item["index"]
 

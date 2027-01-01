@@ -69,7 +69,11 @@ class AudibleClientTests(unittest.TestCase):
                 patch.object(PROBE.time, "sleep"):
             self.assertEqual(PROBE.wait_for_p21_stream(process, root, env, route, 1), 8)
             self.assertEqual(audio.call_count, 2)
-            audio.assert_called_with(env, route, 1234, observe=None)
+            self.assertEqual(audio.call_args.args, (env, route, 1234))
+            self.assertIsNone(audio.call_args.kwargs["observe"])
+            self.assertTrue(audio.call_args.kwargs["allow_initial_pending"])
+            self.assertGreater(audio.call_args.kwargs["timeout"], 0)
+            self.assertLessEqual(audio.call_args.kwargs["timeout"], 3)
 
     def test_three_messages_automatic_cancellation_and_recovery(self):
         data = frame(216) + frame(202) + frame(220) * 3
@@ -103,13 +107,14 @@ class AudibleClientTests(unittest.TestCase):
         client = Client(data)
         with patch.object(PROBE.socket, "socket", return_value=client), \
                 patch.object(PROBE, "wait_for_p21_stream", side_effect=[8, 8, 8]) as wait, \
-                patch.object(PROBE.AUDIO_ROUTE, "require_stream", return_value=8), \
+                patch.object(PROBE.AUDIO_ROUTE, "require_stream", return_value=8) as strict, \
                 patch.object(PROBE.time, "sleep") as sleep:
             result = PROBE.audible_query(proc, Path("unused"), Path("private"), {}, {})
         self.assertEqual([r["outcome"] for r in result["requests"]], ["completed", "cancelled", "completed"])
         self.assertEqual([r["pulse_stream_index"] for r in result["requests"]], [8, 8, 8])
         self.assertEqual(client.sent.count(b"CANCEL SELF\r\n"), 1)
         self.assertEqual([c.args[-1] for c in wait.call_args_list], [1, 2, 3])
+        strict.assert_called_once_with({}, {}, 1234, observe=None)
         self.assertEqual([c.args[0] for c in sleep.call_args_list],
                          [PROBE.P21_LISTEN_SECONDS, PROBE.P21_PLAY_SECONDS, PROBE.P21_LISTEN_SECONDS])
         for bad in (data + frame(703, 2, 4), data.replace(frame(703, 2, 4), frame(702, 2, 4))):

@@ -32,6 +32,8 @@ P21_LISTEN_SECONDS = 1.5
 P22_TRACE_LIMIT = 24
 P22_RUNS = 3
 P22_BETWEEN_RUN_SECONDS = 3.0
+# Qualification safety budget, NOT a PipeWire timing guarantee or fixed delay.
+P22_INITIAL_LINK_BUDGET = 0.5
 
 
 def load_local(name):
@@ -462,12 +464,15 @@ class StreamTrace:
 
     def evidence(self):
         return {"total_samples": self.samples, "dropped_records": self.dropped_records,
+                "initial_pending_link_budget_seconds": P22_INITIAL_LINK_BUDGET,
                 "records": self.records}
 
 
 def wait_for_p21_stream(proc, root, env, route, number, trace=None):
     deadline = time.monotonic() + P19_TIMEOUT
-    while time.monotonic() < deadline:
+    pending_index = None
+    pending_deadline = deadline
+    while time.monotonic() < pending_deadline:
         if proc.poll() is not None:
             raise ValueError("P21 private daemon exited before playback observation")
         _, daemon_log = read_p19_logs(root)
@@ -476,10 +481,35 @@ def wait_for_p21_stream(proc, root, env, route, number, trace=None):
             raise ValueError("P21 unexpected additional speech request")
         if len(groups) == number and groups[-1]:
             observer = trace.observe("await_playback", number) if trace else None
-            index = AUDIO_ROUTE.require_stream(env, route, proc.pid, observe=observer)
-            if index is not None:
+            remaining = pending_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                index = AUDIO_ROUTE.require_stream(env, route, proc.pid, observe=observer,
+                                                   allow_initial_pending=number == 1,
+                                                   timeout=min(3, remaining))
+            except subprocess.TimeoutExpired as exc:
+                if pending_index is not None:
+                    raise ValueError("P22 initial pending audio linkage query timed out") from exc
+                raise
+            observed = time.monotonic()
+            if observed >= pending_deadline:
+                break
+            if isinstance(index, AUDIO_ROUTE.PendingPlaybackLink):
+                if pending_index is None:
+                    pending_index = index.stream_index
+                    pending_deadline = min(deadline, observed + P22_INITIAL_LINK_BUDGET)
+                elif pending_index != index.stream_index:
+                    raise ValueError("P22 pending private playback stream identity changed")
+            elif pending_index is not None and index != pending_index:
+                raise ValueError("P22 pending private playback stream disappeared or changed")
+            elif index is not None:
                 return index
-        time.sleep(0.02)
+        remaining = pending_deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.02, remaining))
+    if pending_index is not None:
+        raise ValueError("P22 initial pending audio linkage did not resolve within qualification budget")
     raise ValueError("P21 expected private playback stream not independently observed")
 
 
