@@ -1980,6 +1980,12 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         INFERENCE.InferenceError, KeyboardInterrupt) as exc:
                     failure, code = exc, proc.poll()
                     diagnostics = failure_diagnostics(root)
+                    if punctuation_test:
+                        try:
+                            diagnostics["p30_symbol_evidence"] = PUNCTUATION.failure_evidence(
+                                read_p19_log(root, "logs/speech-dispatcher.log"))
+                        except (OSError, ValueError) as diagnostic_error:
+                            diagnostics["p30_symbol_evidence"] = {"unavailable": str(diagnostic_error)}
                 finally:
                     try:
                         DISPATCHER.terminate(proc)

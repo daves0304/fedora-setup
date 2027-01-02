@@ -131,6 +131,45 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 self.evidence(module, changed)
 
+    def test_loader_distinguishes_nonlocalized_private_attempts(self):
+        # Match native 0.12.1 MSG2 format, not only abbreviated fake messages.
+        prefix = "[Sat Jan  2 14:01:25 2027 : 203979] speechd:     "
+        lines = [
+            "Trying to load symbols.dic for 'en_GB' from '/private/locale'",
+            "Failed to open file '/private/locale/en_GB/symbols.dic': No such file",
+            "Trying to load symbols.dic from '/private/locale'",
+            "Failed to open file '/private/locale/symbols.dic': No such file",
+            "Trying to load symbols.dic for 'en_GB' from '/usr/share/speech-dispatcher/locale/en_GB/symbols.dic'",
+            "Failed to open file '/usr/share/speech-dispatcher/locale/en_GB/symbols.dic': No such file",
+            f"Trying to load symbols.dic for 'en' from '{POLICY.DICTIONARY}'",
+            "Successful",
+        ]
+        log = "".join(prefix + line + "\n" for line in lines)
+        POLICY.verify_dictionary_load(log)
+        attempts = POLICY.dictionary_load_attempts(log)
+        self.assertEqual([a["terminal"] for a in attempts], ["failed", "failed", "failed", "successful"])
+        self.assertIsNone(attempts[1]["locale"])
+        alternate = log.replace(lines[3], "Successful")
+        with self.assertRaisesRegex(ValueError, "effective dictionary load"):
+            POLICY.verify_dictionary_load(alternate)
+        missing_terminal = log.replace(prefix + lines[3] + "\n", "")
+        with self.assertRaisesRegex(ValueError, "effective dictionary load"):
+            POLICY.verify_dictionary_load(missing_terminal)
+
+    def test_failure_records_capture_early_loader_and_multiline_transforms_not_pcm(self):
+        _, log = log_fixture()
+        records = POLICY.failure_evidence(log + "\nGot audio: eventually 10000 bytes\n")
+        self.assertEqual(records["parsed_attempt_count"], 2)
+        self.assertEqual(records["symbol_transform_count"], 18)
+        self.assertEqual(records["symbol_transforms"][0]["text"], POLICY.TEXT.replace("\n", "\r\n"))
+        self.assertEqual(records["symbol_transforms"][1]["text"], EXPECTED[0])
+        self.assertNotIn("Got audio", str(records))
+        many = "Trying to load unexpected path " + "x" * 500 + "\n"
+        bounded = POLICY.failure_evidence(many * 100)
+        self.assertEqual(bounded["loader_record_count"], 100)
+        self.assertEqual(len(bounded["loader_records"]), POLICY.MAX_DIAGNOSTIC_RECORDS)
+        self.assertTrue(all(len(line) <= POLICY.MAX_DIAGNOSTIC_CHARS for line in bounded["loader_records"]))
+
     def test_no_pcm_shortfall_or_extra_audio(self):
         module, daemon = log_fixture()
         with self.assertRaises(ValueError):
@@ -206,6 +245,21 @@ class IntegrationTests(unittest.TestCase):
             gone.assert_not_called()
             snapshot.assert_not_called()
             self.assertIn("--config-dir", spawn.call_args.args[0])
+
+    def test_p30_failure_preserves_compact_early_evidence_and_cleans_daemon(self):
+        identity = {"sha256": POLICY.SHA256}
+        _, log = log_fixture()
+        with reliability.QualificationIntegrationTests().isolated([]) as (_, stop, _, _), \
+                patch.object(POLICY, "dictionary_identity", return_value=identity), \
+                patch.object(PROBE, "p30_query", return_value={}), \
+                patch.object(PROBE, "p30_evidence", side_effect=ValueError("missing loader evidence")), \
+                patch.object(PROBE, "read_p19_log", return_value=log):
+            with self.assertRaisesRegex(PROBE.DISPATCHER.QualificationError, "missing loader evidence") as caught:
+                PROBE.qualify(Path("unused"), punctuation_test=True)
+            compact = caught.exception.diagnostics["p30_symbol_evidence"]
+            self.assertEqual(compact["symbol_transform_count"], 18)
+            self.assertEqual(compact["parsed_attempt_count"], 2)
+            stop.assert_called_once()
 
     def test_fail_closed_on_dictionary_refusal_change_or_conflicting_mode(self):
         with self.assertRaises(PROBE.INFERENCE.InferenceError):

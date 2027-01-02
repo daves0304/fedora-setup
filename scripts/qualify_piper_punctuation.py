@@ -56,17 +56,58 @@ def dictionary_identity(dispatcher):
             "symbols_preproc": "char", "files": ["symbols.dic"]}
 
 
-def verify_dictionary_load(log):
-    """Observe the actual native loader selecting the pinned English file."""
-    attempts = list(re.finditer(r"Trying to load symbols\.dic for '([^']+)' from '([^']+)'", log))
-    successful = []
+# 0.12.1 logs the second, non-localized user-config lookup without
+# the "for 'locale'" clause. Separate it from both localized attempts.
+LOAD_ATTEMPT = re.compile(r"Trying to load symbols\.dic(?: for '([^']+)')? from '([^']+)'")
+TRANSFORM = re.compile(r"(?m)^.*?\b(before|after): \|([^|]*)\|")
+MAX_DIAGNOSTIC_RECORDS = 32
+MAX_DIAGNOSTIC_CHARS = 384
+
+
+def dictionary_load_attempts(log):
+    """Report each lookup and the first observed terminal before the next."""
+    attempts = list(LOAD_ATTEMPT.finditer(log))
+    result = []
     for i, attempt in enumerate(attempts):
         end = attempts[i + 1].start() if i + 1 < len(attempts) else len(log)
-        terminal = re.search(r"Failed to open file|\bSuccessful\b", log[attempt.end():end])
-        if terminal and terminal[0] == "Successful":
-            successful.append(attempt.groups())
-    if not successful or any(item != ("en", str(DICTIONARY)) for item in successful):
+        terminal = re.search(r"(?m)^.*?(Failed to open file[^\r\n]*|Successful)\r?$",
+                             log[attempt.end():end])
+        result.append({"locale": attempt[1], "source": attempt[2],
+                       "terminal": ("successful" if terminal[1] == "Successful" else "failed")
+                       if terminal else "missing"})
+    return result
+
+
+def verify_dictionary_load(log):
+    """Observe the actual native loader selecting only the pinned English file."""
+    attempts = dictionary_load_attempts(log)
+    successful = [a for a in attempts if a["terminal"] == "successful"]
+    if (not successful or any(a["terminal"] == "missing" for a in attempts)
+            or any((a["locale"], a["source"]) != ("en", str(DICTIONARY)) for a in successful)):
         raise ValueError("P30 effective dictionary load was not the reviewed English file")
+
+
+def failure_evidence(log):
+    """Bounded initial loader/transform evidence from the private synthetic log.
+
+    Preserve even unrecognized load-line formats for diagnosis; do not relax
+    the selection predicate or save the potentially large audio debug log.
+    """
+    loader = []
+    for line in log.splitlines():
+        match = re.search(r"Trying to load [^\r\n]*|Failed to open file[^\r\n]*|\bSuccessful\s*$", line)
+        if match:
+            loader.append(match[0][:MAX_DIAGNOSTIC_CHARS])
+    transforms = [{"stage": m[1], "text": m[2][:MAX_DIAGNOSTIC_CHARS]}
+                  for m in TRANSFORM.finditer(log)]
+    attempts = dictionary_load_attempts(log)
+    return {"loader_records": loader[:MAX_DIAGNOSTIC_RECORDS],
+            "loader_record_count": len(loader),
+            "parsed_attempts": [{**a, "source": a["source"][:MAX_DIAGNOSTIC_CHARS]}
+                                for a in attempts[:MAX_DIAGNOSTIC_RECORDS]],
+            "parsed_attempt_count": len(attempts),
+            "symbol_transforms": transforms[:MAX_DIAGNOSTIC_RECORDS],
+            "symbol_transform_count": len(transforms)}
 
 
 def forwarded_cases(log):
@@ -77,7 +118,7 @@ def forwarded_cases(log):
     punctuation, token spelling, order and duplicate expansions remain exact.
     """
     verify_dictionary_load(log)
-    matches = list(re.finditer(r"(?m)^.*?\b(before|after): \|([^|]*)\|", log))
+    matches = list(TRANSFORM.finditer(log))
     commands = list(re.finditer(r"Command sent to output module: \|(SPEAK|CHAR|KEY|SOUND_ICON)\n\|", log))
     if len(matches) != 2 * len(CASES) or len(commands) != len(CASES):
         raise ValueError("P30 missing or extra symbol transformation or command records")
