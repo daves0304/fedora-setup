@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 from pathlib import Path
 import threading
 import time
@@ -276,6 +277,65 @@ class ProbeQueryTests(unittest.TestCase):
         self.assertIn("Café résumé.\r\n..\r\nRead <tag> & continue.\r\n.\r\n".encode(), client.sent)
         self.assertIn(b"SET SELF PUNCTUATION NONE\r\n", client.sent)
         self.assertEqual(client.sent.count(b"CANCEL SELF\r\n"), 1)
+
+    def audible_client(self, fail_on_fourth=False, wrong_identity=False):
+        data = self.data()
+        if wrong_identity:
+            data = data.replace(frame(702, 4, 7), frame(702, 5, 7))
+        client = echo.EchoClientTests().client(data)
+        timeouts, observations = [], []
+        client.settimeout = timeouts.append
+        original_read = client.stream.readline
+
+        def read_line(*args):
+            line = original_read(*args)
+            observations.append((line, timeouts[-1]))
+            if line == b"702-4\r\n":
+                # Reproduce the observed 223232-byte passage: 5.06 seconds
+                # of real audio, longer than the normal control timeout.
+                if fail_on_fourth or timeouts[-1] < 223232 / (22050 * 2):
+                    raise socket.timeout()
+            return line
+
+        client.stream.readline = read_line
+        return client, timeouts, observations
+
+    def run_audible_client(self, client):
+        with patch.object(PROBE.socket, "socket", return_value=client), \
+                patch.object(PROBE, "wait_for_p21_stream", return_value=42), \
+                patch.object(PROBE.AUDIO_ROUTE, "require_stream", return_value=42), \
+                patch.object(PROBE.time, "sleep"):
+            return PROBE.p29_query(Path("endpoint"), Path("unused"),
+                                   proc=SimpleNamespace(pid=1234), env={}, route={})
+
+    def test_audible_end_uses_pcm_bound_and_other_events_keep_control_timeout(self):
+        client, timeouts, observations = self.audible_client()
+        result = self.run_audible_client(client)
+        self.assertEqual(PROBE.P29_PCM_LIMIT_BYTES, ENGINE.MAX_PCM)
+        self.assertEqual(result["playback_end_budget_seconds"],
+                         ENGINE.MAX_PCM / (ENGINE.SAMPLE_RATE * 2) + PROBE.P19_TIMEOUT)
+        for line, timeout in observations:
+            if line.startswith(b"702"):
+                self.assertGreater(timeout, 223232 / (22050 * 2))
+                self.assertLessEqual(timeout, PROBE.P29_AUDIBLE_END_BUDGET)
+            elif line:
+                self.assertEqual(timeout, PROBE.P19_TIMEOUT)
+        self.assertEqual(timeouts[-1], PROBE.P19_QUIET_SECONDS)
+        self.assertEqual(client.sent.count(b"CANCEL SELF\r\n"), 1)
+        self.assertEqual(len(result["requests"]), 7)
+
+    def test_audible_end_still_fails_on_timeout_and_restores_control_budget(self):
+        client, timeouts, _ = self.audible_client(fail_on_fourth=True)
+        with self.assertRaisesRegex(ValueError, "request 4 timed out awaiting playback END"):
+            self.run_audible_client(client)
+        self.assertEqual(timeouts[-1], PROBE.P19_TIMEOUT)
+        self.assertNotIn(b"CANCEL SELF\r\n", client.sent)
+
+    def test_audible_end_still_requires_exact_message_identity(self):
+        client, timeouts, _ = self.audible_client(wrong_identity=True)
+        with self.assertRaisesRegex(ValueError, "request 4 wrong playback END identity"):
+            self.run_audible_client(client)
+        self.assertEqual(timeouts[-1], PROBE.P19_TIMEOUT)
 
     def test_native_cancellation_gate_requires_decoded_pcm_and_live_worker(self):
         with patch.object(PROBE, "read_p19_logs", return_value=["P29_ENTER 5\n",

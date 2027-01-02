@@ -112,10 +112,12 @@ def voice_query(endpoint):
             return DISPATCHER.read_modules(stream)
 
 
-def read_frame(stream):
+def read_frame(stream, *, before_line=None):
     code = None
     data = []
     for _ in range(32):
+        if before_line is not None:
+            before_line()
         line = stream.readline(1024)
         if len(line) < 6 or not line.endswith(b"\r\n") or not line[:3].isdigit():
             raise ValueError("invalid SSIP frame")
@@ -1355,6 +1357,11 @@ def rate_interruption_query(endpoint, root, *, proc=None, env=None, route=None, 
 
 
 # Synthetic-only inputs; never accept arbitrary caller text on the qualification CLI.
+# Match the candidate engine's 60-second PCM cap (22,050 Hz, mono, signed int16).
+# The audible END event follows playback, not the module's synthesis END.
+P29_PCM_BYTES_PER_SECOND = 22050 * 2
+P29_PCM_LIMIT_BYTES = 60 * P29_PCM_BYTES_PER_SECOND
+P29_AUDIBLE_END_BUDGET = P29_PCM_LIMIT_BYTES / P29_PCM_BYTES_PER_SECOND + P19_TIMEOUT
 P29_SAMPLE = "Build passed. Continue."
 P29_COMPLEX = "Café résumé.\n.\nRead <tag> & continue."
 P29_CASES = ((P29_SAMPLE, 0, 100, False), (P29_SAMPLE, -100, 0, False),
@@ -1388,6 +1395,34 @@ def wait_for_p29_pcm(root, number):
             return
         time.sleep(0.002)
     raise ValueError("P29 decoded PCM not observed before cancellation")
+
+
+def p29_wait_for_audible_end(probe, number, message):
+    """Only the correlated playback END may take the full PCM duration.
+
+    The existing diagnostic allowance covers terminal delivery beyond the
+    engine's maximum audio duration. This is a failure bound, never a delay
+    before success or cancellation. Restore the short protocol timeout even
+    on failure.
+    """
+    deadline = time.monotonic() + P29_AUDIBLE_END_BUDGET
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise socket.timeout()
+        probe.client.settimeout(seconds)
+
+    try:
+        if probe.event(*read_frame(probe.stream, before_line=remaining)) != (702, message):
+            raise ValueError(f"P29 request {number} wrong playback END identity")
+        if time.monotonic() > deadline:
+            raise socket.timeout()
+    except socket.timeout:
+        raise ValueError(f"P29 request {number} timed out awaiting playback END "
+                         f"(PCM-bound budget {P29_AUDIBLE_END_BUDGET:g} seconds)") from None
+    finally:
+        probe.client.settimeout(P19_TIMEOUT)
 
 
 def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
@@ -1432,7 +1467,7 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
                         if AUDIO_ROUTE.require_stream(env, route, proc.pid, observe=observer) != index:
                             raise ValueError("P29 playback stream changed before cancellation")
                     else:
-                        probe.lifecycle(message, [], (702,))
+                        p29_wait_for_audible_end(probe, number, message)
                 elif cancel:
                     wait_for_p29_pcm(root, number)
                 if cancel:
@@ -1454,7 +1489,8 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
                 raise ValueError("P29 unexpected SSIP data or close after recovery")
             return {"client_id": probe.client_id, "requests": requests,
                     "post_recovery_quiet_seconds": P19_QUIET_SECONDS,
-                    **({"listening_gap_seconds": P21_LISTEN_SECONDS} if audible else {})}
+                    **({"listening_gap_seconds": P21_LISTEN_SECONDS,
+                        "playback_end_budget_seconds": P29_AUDIBLE_END_BUDGET} if audible else {})}
 
 
 def p29_evidence(root, audible=False):
@@ -1496,7 +1532,7 @@ def p29_evidence(root, audible=False):
             rf"P29_RESULT {number} {outcome} (\d+) (\d+) (\d+) (\d+|-) ([0-9.eE+-]+) ([0-9.eE+-]+)",
             lines.pop(0) if lines else "")
         if (terminal is None or int(terminal[1]) != sum(frames) or int(terminal[2]) != len(frames)
-                or not sum(frames) <= int(terminal[3]) <= 60 * 22050 * 2):
+                or not sum(frames) <= int(terminal[3]) <= P29_PCM_LIMIT_BYTES):
             raise ValueError("P29 terminal or PCM coverage mismatch")
         scale, gain = float(terminal[5]), float(terminal[6])
         if not math.isfinite(scale) or scale <= 0 or gain != (volume + 100) / 200:
