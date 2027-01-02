@@ -122,7 +122,12 @@ def route_snapshot(env, expected_sink=None):
                                     for channel, value in volume.items()}}
 
 
-def private_streams(env, pid, timeout=3):
+QUALIFICATION_APP = "speech-dispatcher-qualification-piper"
+INSTRUCTION_APP = "fedora-setup-manual-instructions"
+
+
+def private_streams(env, pid, timeout=3, *, application_name=QUALIFICATION_APP):
+    require(application_name in (QUALIFICATION_APP, INSTRUCTION_APP), "Unreviewed private stream identity")
     inputs = pactl_json(env, "list", "sink-inputs", timeout=timeout)
     require(isinstance(inputs, list) and all(isinstance(s, dict) for s in inputs),
             "Invalid PulseAudio playback-stream readback")
@@ -131,7 +136,7 @@ def private_streams(env, pid, timeout=3):
         properties = item.get("properties")
         if (isinstance(properties, dict)
                 and properties.get("application.process.id") == str(pid)
-                and properties.get("application.name") == "speech-dispatcher-qualification-piper"):
+                and properties.get("application.name") == application_name):
             matches.append(item)
     return matches
 
@@ -196,8 +201,10 @@ def initial_pending_link(item):
             and 0 <= volume["mono"]["value"] <= MAX_VOLUME)
 
 
-def require_stream(env, route, pid, observe=None, *, allow_initial_pending=False, timeout=3):
-    matches = private_streams(env, pid, timeout=timeout)
+def require_stream(env, route, pid, observe=None, *, allow_initial_pending=False, timeout=3,
+                   application_name=QUALIFICATION_APP):
+    matches = private_streams(env, pid, timeout=timeout, **(
+        {"application_name": application_name} if application_name != QUALIFICATION_APP else {}))
     report_streams(matches, observe, route["sink_index"])
     # The backend reconnects on sample format change; a stream not yet present
     # or still corked may be observed again, but a wrong route is never accepted.
@@ -223,10 +230,11 @@ def require_stream(env, route, pid, observe=None, *, allow_initial_pending=False
     return item["index"]
 
 
-def require_stream_gone(env, pid, observe=None):
+def require_stream_gone(env, pid, observe=None, *, application_name=QUALIFICATION_APP):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        matches = private_streams(env, pid)
+        matches = private_streams(env, pid, **(
+            {"application_name": application_name} if application_name != QUALIFICATION_APP else {}))
         report_streams(matches, observe)
         if not matches:
             return

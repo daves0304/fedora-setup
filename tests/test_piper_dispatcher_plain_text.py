@@ -12,7 +12,7 @@ import time
 from types import SimpleNamespace
 import unicodedata
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_piper_dispatcher_handshake import PROBE
 from test_piper_dispatcher_interruption import frame, daemon_group
@@ -369,7 +369,7 @@ class ProbeQueryTests(unittest.TestCase):
         for scenario in ("pronunciation", "recovery"):
             client = echo.EchoClientTests().client(self.data(scenario))
             gates = []
-            def permit(name, n):
+            def permit(name, n, prompts):
                 self.assertEqual(name, scenario)
                 self.assertEqual(client.sent.count(b"SPEAK\r\n"), n - 1)
                 gates.append(n)
@@ -380,7 +380,7 @@ class ProbeQueryTests(unittest.TestCase):
                     patch.object(PROBE.AUDIO_ROUTE, "require_stream", return_value=42), \
                     patch.object(PROBE.time, "sleep") as sleep:
                 result = PROBE.p29_query(Path("endpoint"), Path("unused"),
-                                proc=SimpleNamespace(pid=1234), env={}, route=route, manual=scenario)
+                                proc=SimpleNamespace(pid=1234), env={}, route=route, manual=scenario, prompts=Mock())
             self.assertEqual(gates, [1, 2, 3])
             self.assertEqual(snapshot.call_count, 3)
             sleep.assert_not_called()
@@ -391,6 +391,44 @@ class ProbeQueryTests(unittest.TestCase):
                 self.assertIn("Café résumé.\r\n..\r\nRead tag and continue.\r\n.\r\n".encode(), client.sent)
                 self.assertIn("Café résumé.\r\n..\r\nRead <tag> & continue.\r\n.\r\n".encode(), client.sent)
 
+    def test_manual_independent_prompt_finishes_before_enter_and_speak(self):
+        route = reliability.EXPECTED_ROUTE
+        client = echo.EchoClientTests().client(self.data("pronunciation"))
+        events = []
+        def announce(text, label):
+            n = int(label[-1])
+            self.assertEqual(client.sent.count(b"SPEAK\r\n"), n - 1)
+            self.assertIn("Press Enter", text)
+            events.append(("prompt", n))
+        def enter():
+            n = len(events) // 2 + 1
+            self.assertEqual(events[-1], ("prompt", n))
+            self.assertEqual(client.sent.count(b"SPEAK\r\n"), n - 1)
+            events.append(("enter", n))
+            return "\n"
+        with patch.object(PROBE.socket, "socket", return_value=client), \
+                patch.object(PROBE.sys, "stdin", SimpleNamespace(readline=enter)), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                patch.object(PROBE.AUDIO_ROUTE, "route_snapshot", return_value=route), \
+                patch.object(PROBE, "wait_for_p21_stream", return_value=42):
+            PROBE.p29_query(Path("endpoint"), Path("unused"), proc=SimpleNamespace(pid=1234),
+                            env={}, route=route, manual="pronunciation", prompts=SimpleNamespace(speak=announce))
+        self.assertEqual(events, [("prompt", 1), ("enter", 1), ("prompt", 2), ("enter", 2),
+                                  ("prompt", 3), ("enter", 3)])
+
+    def test_manual_prompt_failure_prevents_enter_and_speech(self):
+        route = reliability.EXPECTED_ROUTE
+        client = echo.EchoClientTests().client(self.data("pronunciation"))
+        reader = Mock()
+        with patch.object(PROBE.socket, "socket", return_value=client), \
+                patch.object(PROBE.sys, "stdin", reader), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "prompt failed"):
+                PROBE.p29_query(Path("endpoint"), Path("unused"), proc=SimpleNamespace(pid=1234),
+                                env={}, route=route, manual="pronunciation",
+                                prompts=SimpleNamespace(speak=Mock(side_effect=ValueError("prompt failed"))))
+        reader.readline.assert_not_called()
+        self.assertNotIn(b"SPEAK\r\n", client.sent)
+
     def test_manual_route_change_after_enter_refuses_before_speech(self):
         route = reliability.EXPECTED_ROUTE
         client = echo.EchoClientTests().client(self.data("pronunciation"))
@@ -399,20 +437,20 @@ class ProbeQueryTests(unittest.TestCase):
                 patch.object(PROBE.AUDIO_ROUTE, "route_snapshot", return_value={**route, "sink_muted": True}):
             with self.assertRaisesRegex(ValueError, "route changed"):
                 PROBE.p29_query(Path("endpoint"), Path("unused"), proc=SimpleNamespace(pid=1234),
-                                env={}, route=route, manual="pronunciation")
+                                env={}, route=route, manual="pronunciation", prompts=Mock())
         self.assertNotIn(b"SPEAK\r\n", client.sent)
 
     def test_manual_enter_accepts_blank_only_and_eof_aborts(self):
         output = io.StringIO()
         with patch.object(PROBE.sys, "stdin", io.StringIO("not enter\n\n")), \
                 contextlib.redirect_stderr(output):
-            PROBE.p29_wait_for_enter("pronunciation", 2)
+            PROBE.p29_wait_for_enter("pronunciation", 2, Mock())
         self.assertIn("Pronunciation 2 of 3", output.getvalue())
         self.assertIn("Sample not started", output.getvalue())
         self.assertNotIn("not enter", output.getvalue())
         with patch.object(PROBE.sys, "stdin", io.StringIO("")), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "input closed"):
-                PROBE.p29_wait_for_enter("recovery", 1)
+                PROBE.p29_wait_for_enter("recovery", 1, Mock())
 
     def test_manual_requires_local_terminal_not_ssh_or_redirected_input(self):
         for stdin, stderr, env in ((False, True, {}), (True, False, {}),
@@ -438,10 +476,15 @@ class ProbeQueryTests(unittest.TestCase):
             with self.subTest(scenario=scenario), \
                     reliability.QualificationIntegrationTests().isolated([route, route]), \
                     patch.object(PROBE, "p29_require_local_terminal") as local, \
+                    patch.object(PROBE.MANUAL_PROMPTS, "require_prerequisites"), \
+                    patch.object(PROBE.MANUAL_PROMPTS, "ManualPrompts") as factory, \
                     patch.object(PROBE, "p29_query", return_value={"requests": []}) as query, \
                     patch.object(PROBE, "p29_evidence", return_value={}) as evidence:
+                factory.return_value.evidence.return_value = {"completed_prompts": 4}
                 result = PROBE.qualify(Path("unused"), plain_text_audio_sink=reliability.SINK,
                                        plain_text_manual=scenario)
+            factory.return_value.speak.assert_called_once_with(
+                "Machine checks passed. Listening assessment still required.", "machine-pass")
             local.assert_called_once()
             self.assertEqual(query.call_args.kwargs["manual"], scenario)
             self.assertEqual(evidence.call_args.kwargs["manual"], scenario)
@@ -450,10 +493,34 @@ class ProbeQueryTests(unittest.TestCase):
             self.assertEqual(result["protocol_interruption_tested"], scenario == "recovery")
             self.assertFalse(result["speech_rate_protocol_tested"])
 
+    def test_manual_failure_is_announced_only_after_safe_cleanup(self):
+        route = reliability.EXPECTED_ROUTE
+        with reliability.QualificationIntegrationTests().isolated([route, route]) as (_, stop, gone, _), \
+                patch.object(PROBE, "p29_require_local_terminal"), \
+                patch.object(PROBE.MANUAL_PROMPTS, "require_prerequisites"), \
+                patch.object(PROBE.MANUAL_PROMPTS, "ManualPrompts") as factory, \
+                patch.object(PROBE, "p29_query", side_effect=ValueError("candidate failed")):
+            channel = factory.return_value
+            channel.total, channel.failed = 1, False
+            channel.evidence.return_value = {"completed_prompts": 2}
+            def announce(text, label):
+                stop.assert_called_once()
+                gone.assert_called_once()
+                self.assertEqual(label, "machine-fail")
+                self.assertEqual(text, "Machine checks failed. Test stopped.")
+            channel.speak.side_effect = announce
+            with self.assertRaisesRegex(PROBE.DISPATCHER.QualificationError, "candidate failed") as caught:
+                PROBE.qualify(Path("unused"), plain_text_audio_sink=reliability.SINK,
+                              plain_text_manual="pronunciation")
+            channel.speak.assert_called_once()
+            self.assertEqual(caught.exception.diagnostics["independent_instructions"]["completed_prompts"], 2)
+
     def test_manual_operator_abort_preserves_cleanup(self):
         route = reliability.EXPECTED_ROUTE
         with reliability.QualificationIntegrationTests().isolated([route, route]) as (_, stop, gone, snapshot), \
                 patch.object(PROBE, "p29_require_local_terminal"), \
+                patch.object(PROBE.MANUAL_PROMPTS, "require_prerequisites"), \
+                patch.object(PROBE.MANUAL_PROMPTS, "ManualPrompts") as factory, \
                 patch.object(PROBE, "p29_query", side_effect=KeyboardInterrupt):
             with self.assertRaises(PROBE.DISPATCHER.QualificationError) as caught:
                 PROBE.qualify(Path("unused"), plain_text_audio_sink=reliability.SINK,
@@ -463,6 +530,7 @@ class ProbeQueryTests(unittest.TestCase):
         self.assertEqual(snapshot.call_count, 2)
         self.assertTrue(caught.exception.diagnostics["audio_cleanup"]["audio_route_unchanged_at_readback"])
         self.assertEqual(str(caught.exception), "KeyboardInterrupt")
+        factory.return_value.speak.assert_not_called()
 
     def test_native_cancellation_gate_requires_decoded_pcm_and_live_worker(self):
         with patch.object(PROBE, "read_p19_logs", return_value=["P29_ENTER 5\n",

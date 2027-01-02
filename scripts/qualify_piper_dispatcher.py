@@ -99,6 +99,7 @@ def load_local(name):
 INFERENCE = load_local("qualify_piper_inference")
 DISPATCHER = load_local("qualify_speech_dispatcher")
 AUDIO_ROUTE = load_local("qualify_piper_audio_route")
+MANUAL_PROMPTS = load_local("qualify_piper_manual_prompts")
 
 
 def voice_query(endpoint):
@@ -1402,19 +1403,21 @@ def p29_require_local_terminal():
         raise ValueError("P29 manual listening requires a local interactive laptop terminal")
 
 
-def p29_wait_for_enter(scenario, number):
-    # Prompts belong to the ordinary terminal/screen reader, never the
-    # candidate speech path or JSON result. Blank Enter only; no timer.
+def p29_wait_for_enter(scenario, number, prompts):
+    # The independent robotic instruction finishes before Enter can submit
+    # any candidate speech. Keep a text equivalent on the ordinary terminal.
     label = P29_MANUAL_PROMPTS[scenario][number - 1]
-    print(f"{scenario.capitalize()} {number} of {len(p29_cases(scenario))}: {label}",
-          file=sys.stderr, flush=True)
+    instruction = f"{scenario.capitalize()} {number} of {len(p29_cases(scenario))}: {label}"
+    ready = "Press Enter when ready, or Control C to stop."
+    prompts.speak(instruction + " " + ready, f"{scenario}-{number}")
+    print(instruction + " " + ready, file=sys.stderr, flush=True)
     while True:
-        print("Press Enter when ready, or Ctrl-C to stop.", file=sys.stderr, flush=True)
         answer = sys.stdin.readline()
         if answer == "":
             raise ValueError("P29 manual input closed before sample")
         if answer in ("\n", "\r\n"):
             return
+        prompts.speak("Sample not started. Press Enter when ready.", "enter-again")
         print("Sample not started. Enter only.", file=sys.stderr, flush=True)
 
 
@@ -1472,11 +1475,13 @@ def p29_wait_for_audible_end(probe, number, message):
         probe.client.settimeout(P19_TIMEOUT)
 
 
-def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, manual=None):
+def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, manual=None, prompts=None):
     audible = proc is not None
     cases = p29_cases(manual)
-    if manual is not None and not audible:
-        raise ValueError("P29 manual scenario requires audible mode")
+    if manual is not None and (not audible or prompts is None):
+        raise ValueError("P29 manual scenario requires audible mode and independent instructions")
+    if prompts is not None and manual is None:
+        raise ValueError("P29 independent instructions require manual scenario")
     if (audible and (env is None or route is None)
             or not audible and any(x is not None for x in (env, route, trace))):
         raise ValueError("P29 inconsistent audio observation context")
@@ -1502,7 +1507,7 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, ma
             requests = []
             for number, (text, rate, volume, cancel) in enumerate(cases, 1):
                 if manual is not None:
-                    p29_wait_for_enter(manual, number)
+                    p29_wait_for_enter(manual, number, prompts)
                     if AUDIO_ROUTE.route_snapshot(env, route["sink_name"]) != route:
                         raise ValueError("P29 audio route changed while waiting for operator")
                 setting(f"SET SELF RATE {rate}", 203)
@@ -1686,6 +1691,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
         INFERENCE.require(plain_text_audio_sink is not None and not plain_text_test,
                           "P29 manual scenario requires explicit audible mode")
         p29_require_local_terminal()
+        MANUAL_PROMPTS.require_prerequisites()
     text_mode = plain_text_test or plain_text_audio_sink is not None
     audible_test = any(sink is not None for sink in
                        (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink,
@@ -1756,6 +1762,7 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 settings["rate_test"] = True
             config.write_text(json.dumps(settings))
             audio_config = 'AudioOutputMethod "alsa"\nAudioALSADevice "qualification_null"\n'
+            prompts = None
             if audible_test:
                 pulse_env = AUDIO_ROUTE.private_pulse_environment(root, AUDIO_ROUTE.session_socket())
                 route = AUDIO_ROUTE.route_snapshot(pulse_env,
@@ -1770,6 +1777,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 INFERENCE.require(expected_audio_route is None or route == expected_audio_route,
                                   "Audio route changed between audible qualification runs")
                 trace = StreamTrace()
+                if plain_text_manual is not None:
+                    prompts = MANUAL_PROMPTS.ManualPrompts(root, pulse_env, route, AUDIO_ROUTE)
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             # P27 isolates exact echo; P29 preserves plain punctuation at NONE.
             # Neither qualification loads symbol dictionaries.
@@ -1807,7 +1816,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     if text_mode:
                         dispatcher_version = require_p19_dispatcher(root)
                         manual_options = {"manual": plain_text_manual} if plain_text_manual is not None else {}
-                        speech = p29_query(endpoint, root, **manual_options, **({"proc": proc, "env": pulse_env,
+                        speech = p29_query(endpoint, root, **manual_options, **({"prompts": prompts} if prompts is not None else {}),
+                                           **({"proc": proc, "env": pulse_env,
                                            "route": route, "trace": trace} if audible_test else {}))
                         evidence = p29_evidence(root, audible=audible_test, **manual_options)
                     elif audible_test:
@@ -1899,6 +1909,25 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                             diagnostics["expected_audio_route"] = route
                             diagnostics["private_audio_stream_trace"] = trace.evidence()
                             diagnostics["audio_cleanup"] = cleanup
+                if prompts is not None:
+                    # Announce results only after Cori/daemon cleanup. No further
+                    # prompt on operator abort or a failed/unverified prompt route.
+                    try:
+                        if failure is None:
+                            prompts.speak("Machine checks passed. Listening assessment still required.", "machine-pass")
+                        elif (not isinstance(failure, KeyboardInterrupt) and not prompts.failed
+                              and prompts.total and not cleanup["errors"]
+                              and str(failure) != "P29 manual input closed before sample"):
+                            prompts.speak("Machine checks failed. Test stopped.", "machine-fail")
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+                        if failure is None:
+                            failure, code = exc, proc.poll()
+                            diagnostics = failure_diagnostics(root)
+                            diagnostics["audio_cleanup"] = cleanup
+                        else:
+                            diagnostics["independent_instruction_announcement_failed"] = True
+                    if failure is not None:
+                        diagnostics["independent_instructions"] = prompts.evidence()
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure) or type(failure).__name__, code, diagnostics)
             if text_mode:
@@ -1919,7 +1948,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                                   protocol_interruption_tested=plain_text_manual == "recovery",
                                   speech_rate_protocol_tested=False,
                                   speech_volume_protocol_tested=plain_text_manual == "recovery",
-                                  full_p29_sequence_tested=False)
+                                  full_p29_sequence_tested=False,
+                                  independent_instructions=prompts.evidence())
                 if audible_test:
                     result.update(audio_route=route, private_playback_stream_verified=True,
                                   audio_route_unchanged_at_readback=True, private_playback_stream_removed=True,
