@@ -30,20 +30,46 @@ class DictionaryTests(unittest.TestCase):
             data = b"reviewed test dictionary"
             path.write_bytes(data)
             digest = hashlib.sha256(data).hexdigest()
+            base = Path(tmp) / "base" / "symbols.dic"
+            base.parent.mkdir()
+            base_data = b"reviewed test base dictionary"
+            base.write_bytes(base_data)
+            base_digest = hashlib.sha256(base_data).hexdigest()
             good = SimpleNamespace(returncode=0, stdout=(POLICY.PACKAGE + "\n").encode())
             with patch.object(POLICY, "DICTIONARY", path), patch.object(POLICY, "SHA256", digest), \
+                    patch.object(POLICY, "BASE_DICTIONARY", base), \
+                    patch.object(POLICY, "BASE_SHA256", base_digest), \
                     patch.object(POLICY.subprocess, "run", return_value=good) as rpm:
                 evidence = POLICY.dictionary_identity(Path("/usr/bin/speech-dispatcher"))
                 self.assertEqual(evidence["sha256"], digest)
                 self.assertEqual(evidence["dictionary_locale"], "en")
+                self.assertEqual(evidence["sources"], [
+                    {"locale": "en", "path": str(path), "sha256": digest},
+                    {"locale": "base", "path": str(base), "sha256": base_digest}])
                 self.assertEqual([c.args[0] for c in rpm.call_args_list],
                                  [[str(POLICY.RPM), "-qf", "/usr/bin/speech-dispatcher"],
-                                  [str(POLICY.RPM), "-qf", str(path)]])
+                                  [str(POLICY.RPM), "-qf", str(path)],
+                                  [str(POLICY.RPM), "-qf", str(base)]])
                 self.assertEqual(path.read_bytes(), data)
                 path.write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "bytes differ"):
                     POLICY.dictionary_identity(Path("/usr/bin/speech-dispatcher"))
                 path.write_bytes(data)
+                base.write_bytes(b"changed base")
+                with self.assertRaisesRegex(ValueError, "bytes differ.*base/symbols.dic"):
+                    POLICY.dictionary_identity(Path("/usr/bin/speech-dispatcher"))
+                base.unlink()
+                with self.assertRaises(OSError):
+                    POLICY.dictionary_identity(Path("/usr/bin/speech-dispatcher"))
+                base.symlink_to(path)
+                with self.assertRaises(OSError):
+                    POLICY.dictionary_identity(Path("/usr/bin/speech-dispatcher"))
+                base.unlink()
+                base.write_bytes(base_data)
+                rpm.side_effect = [good, good, SimpleNamespace(returncode=0, stdout=b"foreign-package\n")]
+                with self.assertRaisesRegex(ValueError, "unreviewed.*base/symbols.dic"):
+                    POLICY.dictionary_identity(Path("/usr/bin/speech-dispatcher"))
+                rpm.side_effect = None
                 localized = Path(tmp) / "en_GB" / path.name
                 localized.parent.mkdir()
                 localized.write_bytes(data)
@@ -71,6 +97,8 @@ def log_fixture():
     daemon = ("symbols: Trying to load symbols.dic for 'en_GB' from '/missing'\n"
               "symbols: Failed to open file '/missing': No such file\n"
               f"symbols: Trying to load symbols.dic for 'en' from '{POLICY.DICTIONARY}'\n"
+              "symbols: Successful\n"
+              f"symbols: Trying to load symbols.dic for 'base' from '{POLICY.BASE_DICTIONARY}'\n"
               "symbols: Successful\n")
     for number, (case, output) in enumerate(zip(POLICY.CASES, EXPECTED), 1):
         data = output.encode("utf-8")
@@ -141,13 +169,23 @@ class EvidenceTests(unittest.TestCase):
             "Failed to open file '/private/locale/symbols.dic': No such file",
             "Trying to load symbols.dic for 'en_GB' from '/usr/share/speech-dispatcher/locale/en_GB/symbols.dic'",
             "Failed to open file '/usr/share/speech-dispatcher/locale/en_GB/symbols.dic': No such file",
+            "Trying to load symbols.dic for 'en' from '(null)/locale'",
+            "Failed to open file '': No such file or directory",
+            "Trying to load symbols.dic from '(null)/locale'",
+            "Failed to open file '': No such file or directory",
             f"Trying to load symbols.dic for 'en' from '{POLICY.DICTIONARY}'",
+            "Successful",
+            "Trying to load symbols.dic for 'base' from '(null)/locale'",
+            "Failed to open file '': No such file or directory",
+            "Trying to load symbols.dic from '(null)/locale'",
+            "Failed to open file '': No such file or directory",
+            f"Trying to load symbols.dic for 'base' from '{POLICY.BASE_DICTIONARY}'",
             "Successful",
         ]
         log = "".join(prefix + line + "\n" for line in lines)
         POLICY.verify_dictionary_load(log)
         attempts = POLICY.dictionary_load_attempts(log)
-        self.assertEqual([a["terminal"] for a in attempts], ["failed", "failed", "failed", "successful"])
+        self.assertEqual([a["terminal"] for a in attempts], ["failed", "failed", "failed", "failed", "failed", "successful", "failed", "failed", "successful"])
         self.assertIsNone(attempts[1]["locale"])
         alternate = log.replace(lines[3], "Successful")
         with self.assertRaisesRegex(ValueError, "effective dictionary load"):
@@ -156,10 +194,20 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "effective dictionary load"):
             POLICY.verify_dictionary_load(missing_terminal)
 
+    def test_require_exact_english_then_implicit_base_load_no_extra_success(self):
+        en = f"Trying to load symbols.dic for 'en' from '{POLICY.DICTIONARY}'\nSuccessful\n"
+        base = f"Trying to load symbols.dic for 'base' from '{POLICY.BASE_DICTIONARY}'\nSuccessful\n"
+        POLICY.verify_dictionary_load(en + base)
+        for log in (en, base, base + en, en + base + base,
+                    en + base.replace(str(POLICY.BASE_DICTIONARY), "/private/base/symbols.dic"),
+                    en + base.replace("'base'", "'en'")):
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "reviewed English and base"):
+                POLICY.verify_dictionary_load(log)
+
     def test_failure_records_capture_early_loader_and_multiline_transforms_not_pcm(self):
         _, log = log_fixture()
         records = POLICY.failure_evidence(log + "\nGot audio: eventually 10000 bytes\n")
-        self.assertEqual(records["parsed_attempt_count"], 2)
+        self.assertEqual(records["parsed_attempt_count"], 3)
         self.assertEqual(records["symbol_transform_count"], 18)
         self.assertEqual(records["symbol_transforms"][0]["text"], POLICY.TEXT.replace("\n", "\r\n"))
         self.assertEqual(records["symbol_transforms"][1]["text"], EXPECTED[0])
@@ -258,7 +306,7 @@ class IntegrationTests(unittest.TestCase):
                 PROBE.qualify(Path("unused"), punctuation_test=True)
             compact = caught.exception.diagnostics["p30_symbol_evidence"]
             self.assertEqual(compact["symbol_transform_count"], 18)
-            self.assertEqual(compact["parsed_attempt_count"], 2)
+            self.assertEqual(compact["parsed_attempt_count"], 3)
             stop.assert_called_once()
 
     def test_fail_closed_on_dictionary_refusal_change_or_conflicting_mode(self):

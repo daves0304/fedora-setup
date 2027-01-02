@@ -1,7 +1,7 @@
 """P30 synthetic-only dictionary identity and symbol transformation policy.
 
-The reviewed Fedora file matches Speech Dispatcher 0.12.1 upstream exactly.
-Use the packaged English rules only; no user dictionaries or emoji expansion.
+Require the reviewed English and implicit base dictionaries from 0.12.1.
+Use packaged symbols.dic rules only; no user dictionaries or emoji expansion.
 Never synthesize or change punctuation here.
 """
 import hashlib
@@ -15,6 +15,8 @@ PACKAGE = "speech-dispatcher-0.12.1-9.fc45.x86_64"
 RPM = Path("/usr/bin/rpm")
 DICTIONARY = Path("/usr/share/speech-dispatcher/locale/en/symbols.dic")
 SHA256 = "b04b2fc991e23c547665e25df35d9062e74273dbae9a22e437ba41afe154aa32"
+BASE_DICTIONARY = Path("/usr/share/speech-dispatcher/locale/base/symbols.dic")
+BASE_SHA256 = "34dc6ef50bfe55c750726146bea1fd947b7ad279c70ea75dd810a22bd24bb5ce"
 MAX_DICTIONARY_BYTES = 128 * 1024
 CONFIG = 'SymbolsPreproc "char"\nSymbolsPreprocFile "symbols.dic"\n'
 LEVELS = ("none", "some", "most", "all")
@@ -32,28 +34,44 @@ CASES = tuple(case for level, expected in zip(LEVELS, EXPECTED)
                   ("none", "SPEAK", TEXT, EXPECTED[0]),)
 
 
+def reviewed_sources():
+    # speech_symbols_processor_new always supplements the locale source
+    # with base. Preserve that order and verify both exact installed files.
+    return (("en", DICTIONARY, SHA256), ("base", BASE_DICTIONARY, BASE_SHA256))
+
+
+def verify_dictionary_bytes(path, expected):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_DICTIONARY_BYTES:
+            raise ValueError(f"P30 invalid dictionary file: {path}")
+        data = stream.read(MAX_DICTIONARY_BYTES + 1)
+    observed = hashlib.sha256(data).hexdigest()
+    if len(data) != info.st_size or observed != expected:
+        raise ValueError(f"P30 dictionary bytes differ from reviewed baseline: {path}; "
+                         f"expected SHA256 {expected}; observed {observed}")
+
+
 def dictionary_identity(dispatcher):
     """Read-only exact package/bytes check, before and after the private run."""
     localized = DICTIONARY.parent.parent / "en_GB" / DICTIONARY.name
     if localized.exists() or localized.is_symlink():
         raise ValueError("P30 unexpected en_GB symbols dictionary; review precedence")
-    for path in (dispatcher, DICTIONARY):
+    sources = reviewed_sources()
+    for path in (dispatcher, *(source[1] for source in sources)):
         result = subprocess.run([str(RPM), "-qf", str(path)], capture_output=True,
                                 stdin=subprocess.DEVNULL, timeout=5,
                                 env={"PATH": "/usr/bin:/usr/sbin", "LANG": "C.UTF-8"})
         if result.returncode or result.stdout.strip() != PACKAGE.encode("ascii"):
-            raise ValueError("P30 unreviewed Speech Dispatcher RPM ownership")
-    fd = os.open(DICTIONARY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_DICTIONARY_BYTES:
-            raise ValueError("P30 invalid dictionary file")
-        data = stream.read(MAX_DICTIONARY_BYTES + 1)
-    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != SHA256:
-        raise ValueError("P30 dictionary bytes differ from reviewed baseline")
+            raise ValueError(f"P30 unreviewed Speech Dispatcher RPM ownership: {path}")
+    for _, path, digest in sources:
+        verify_dictionary_bytes(path, digest)
     return {"package": PACKAGE, "path": str(DICTIONARY), "sha256": SHA256,
             "language": "en-gb", "dictionary_locale": "en",
-            "symbols_preproc": "char", "files": ["symbols.dic"]}
+            "symbols_preproc": "char", "files": ["symbols.dic"],
+            "sources": [{"locale": locale, "path": str(path), "sha256": digest}
+                        for locale, path, digest in sources]}
 
 
 # 0.12.1 logs the second, non-localized user-config lookup without
@@ -79,12 +97,12 @@ def dictionary_load_attempts(log):
 
 
 def verify_dictionary_load(log):
-    """Observe the actual native loader selecting only the pinned English file."""
+    """Observe exactly the reviewed English source followed by native base."""
     attempts = dictionary_load_attempts(log)
-    successful = [a for a in attempts if a["terminal"] == "successful"]
-    if (not successful or any(a["terminal"] == "missing" for a in attempts)
-            or any((a["locale"], a["source"]) != ("en", str(DICTIONARY)) for a in successful)):
-        raise ValueError("P30 effective dictionary load was not the reviewed English file")
+    successful = [(a["locale"], a["source"]) for a in attempts if a["terminal"] == "successful"]
+    expected = [(locale, str(path)) for locale, path, _ in reviewed_sources()]
+    if (any(a["terminal"] == "missing" for a in attempts) or successful != expected):
+        raise ValueError("P30 effective dictionary loads were not the reviewed English and base files")
 
 
 def failure_evidence(log):
