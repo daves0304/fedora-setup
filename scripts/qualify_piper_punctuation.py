@@ -34,6 +34,27 @@ CASES = tuple(case for level, expected in zip(LEVELS, EXPECTED)
                   ("none", "SPEAK", TEXT, EXPECTED[0]),)
 
 
+def cases(manual=None):
+    """Select only fixed qualification scenarios; no caller-provided text."""
+    if manual is None:
+        return CASES
+    if manual == "text":
+        return tuple(case for case in CASES if case[1] == "SPEAK")
+    if manual == "character":
+        return tuple(case for case in CASES if case[1] == "CHAR")
+    raise ValueError("P30 unknown manual scenario")
+
+
+def manual_instruction(manual, number):
+    selected = cases(manual)
+    if manual is None or not 1 <= number <= len(selected):
+        raise ValueError("P30 invalid manual sample")
+    level = selected[number - 1][0]
+    reset = " Reset to None." if manual == "text" and number == len(selected) else ""
+    subject = "Punctuation text" if manual == "text" else "Explicit character"
+    return f"{subject} {number} of {len(selected)}. Level {level.capitalize()}.{reset}"
+
+
 def reviewed_sources():
     # speech_symbols_processor_new always supplements the locale source
     # with base. Preserve that order and verify both exact installed files.
@@ -128,21 +149,22 @@ def failure_evidence(log):
             "symbol_transform_count": len(transforms)}
 
 
-def forwarded_cases(log):
+def forwarded_cases(log, manual=None):
     """Match independent server before/after records to the fixed expectations.
 
     Preserve exact forwarded text for the module digest/length check. Normalize
     only whitespace for comparison with the source-derived semantic fixture;
     punctuation, token spelling, order and duplicate expansions remain exact.
     """
+    selected = cases(manual)
     verify_dictionary_load(log)
     matches = list(TRANSFORM.finditer(log))
     commands = list(re.finditer(r"Command sent to output module: \|(SPEAK|CHAR|KEY|SOUND_ICON)\n\|", log))
-    if len(matches) != 2 * len(CASES) or len(commands) != len(CASES):
+    if len(matches) != 2 * len(selected) or len(commands) != len(selected):
         raise ValueError("P30 missing or extra symbol transformation or command records")
     result = []
     previous = -1
-    for number, (level, command, source, expected) in enumerate(CASES, 1):
+    for number, (level, command, source, expected) in enumerate(selected, 1):
         before, after = matches[(number - 1) * 2:number * 2]
         literal = after[2].replace("\r\n", "\n")
         outbound = commands[number - 1]
