@@ -201,11 +201,14 @@ class AdapterTests(unittest.TestCase):
 
 
 class ProbeEvidenceTests(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, manual=None):
         lines = ["P29_MODEL_LOADED"]
         parts = []
-        for n, ((text, rate, volume, cancel), size) in enumerate(zip(PROBE.P29_CASES,
-                                                                    (10000, 20000, 4000, 10000, 20000, 10000, 10000)), 1):
+        sizes_by_case = {None: (10000, 20000, 4000, 10000, 20000, 10000, 10000),
+                         "pronunciation": (10000, 10000, 10000),
+                         "recovery": (20000, 10000, 10000)}
+        for n, ((text, rate, volume, cancel), size) in enumerate(
+                zip(PROBE.p29_cases(manual), sizes_by_case[manual]), 1):
             data = unicodedata.normalize("NFKC", text).encode("utf-8")
             lines += [f"P29_START {n} {rate} {volume} {len(data)} {hashlib.sha256(data).hexdigest()}", f"P29_ENTER {n}"]
             sizes = [min(10000, size - i) for i in range(0, size, 10000)]
@@ -219,10 +222,10 @@ class ProbeEvidenceTests(unittest.TestCase):
             parts.append(daemon_group(sizes[:1]) + DISCARD + CLEAR if cancel else daemon_group(sizes))
         return "\n".join(lines) + "\n", "".join(parts)
 
-    def evidence(self, module, daemon, audible=False):
+    def evidence(self, module, daemon, audible=False, manual=None):
         with patch.object(PROBE, "read_p19_logs", return_value=[module, daemon]), \
                 patch.object(PROBE, "require_pulse_backend"):
-            return PROBE.p29_evidence(Path("unused"), audible=audible)
+            return PROBE.p29_evidence(Path("unused"), audible=audible, manual=manual)
 
     def test_exact_synthetic_sample_and_frame_accounting(self):
         result = self.evidence(*self.fixture())
@@ -244,6 +247,30 @@ class ProbeEvidenceTests(unittest.TestCase):
             with self.subTest(mutation=(m != module, d != daemon)), self.assertRaises(ValueError):
                 self.evidence(m, d)
 
+    def test_manual_evidence_only_claims_tested_subset(self):
+        for scenario in ("pronunciation", "recovery"):
+            with self.subTest(scenario=scenario):
+                module, daemon = self.fixture(scenario)
+                result = self.evidence(module, daemon, audible=True, manual=scenario)
+                self.assertTrue(result["text_identity_verified"])
+                self.assertFalse(result["duration_order_verified"])
+                self.assertEqual(result["module_requests"], 3)
+                self.assertEqual(result["mute_pcm_zero_verified"], scenario == "recovery")
+                if scenario == "recovery":
+                    self.assertEqual(result["requests"][0]["outcome"], "cancelled")
+                    self.assertEqual(result["requests"][1]["module_pcm_peak"], 0)
+                with self.assertRaises(ValueError):
+                    self.evidence(module, daemon, audible=True)
+                with self.assertRaises(ValueError):
+                    self.evidence(module, daemon, audible=False, manual=scenario)
+
+    def test_manual_recovery_requires_queue_clear_and_mute(self):
+        module, daemon = self.fixture("recovery")
+        for m, d in ((module, daemon.replace(CLEAR, "")),
+                     (module.replace("P29_FRAME 2 10000 0 0", "P29_FRAME 2 10000 1 1"), daemon)):
+            with self.assertRaises(ValueError):
+                self.evidence(m, d, audible=True, manual="recovery")
+
     def test_completed_native_synthesis_requires_daemon_owned_cancel_evidence(self):
         module, daemon = self.fixture()
         module = module.replace("P29_STOP 5\n", "").replace(
@@ -257,11 +284,11 @@ class ProbeEvidenceTests(unittest.TestCase):
 
 
 class ProbeQueryTests(unittest.TestCase):
-    def data(self):
+    def data(self, manual=None):
         data = frame(216) + frame(202) + frame(220) * 3
         data += b"".join(frame(code) for code in (201, 209, 205, 219, 204, 207, 206))
         data += frame(251, "en-gb") + frame(251, "none")
-        for n, (_, rate, volume, cancel) in enumerate(PROBE.P29_CASES, 1):
+        for n, (_, rate, volume, cancel) in enumerate(PROBE.p29_cases(manual), 1):
             data += frame(203) + frame(218) + frame(251, rate) + frame(251, volume)
             data += frame(230) + frame(225, n) + frame(701, n, 7)
             data += frame(213) + frame(703, n, 7) if cancel else frame(702, n, 7)
@@ -336,6 +363,106 @@ class ProbeQueryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "request 4 wrong playback END identity"):
             self.run_audible_client(client)
         self.assertEqual(timeouts[-1], PROBE.P19_TIMEOUT)
+
+    def test_manual_cases_are_gated_individually_with_no_automatic_gap(self):
+        route = reliability.EXPECTED_ROUTE
+        for scenario in ("pronunciation", "recovery"):
+            client = echo.EchoClientTests().client(self.data(scenario))
+            gates = []
+            def permit(name, n):
+                self.assertEqual(name, scenario)
+                self.assertEqual(client.sent.count(b"SPEAK\r\n"), n - 1)
+                gates.append(n)
+            with self.subTest(scenario=scenario), patch.object(PROBE.socket, "socket", return_value=client), \
+                    patch.object(PROBE, "p29_wait_for_enter", side_effect=permit), \
+                    patch.object(PROBE.AUDIO_ROUTE, "route_snapshot", return_value=route) as snapshot, \
+                    patch.object(PROBE, "wait_for_p21_stream", return_value=42), \
+                    patch.object(PROBE.AUDIO_ROUTE, "require_stream", return_value=42), \
+                    patch.object(PROBE.time, "sleep") as sleep:
+                result = PROBE.p29_query(Path("endpoint"), Path("unused"),
+                                proc=SimpleNamespace(pid=1234), env={}, route=route, manual=scenario)
+            self.assertEqual(gates, [1, 2, 3])
+            self.assertEqual(snapshot.call_count, 3)
+            sleep.assert_not_called()
+            self.assertEqual(result["operator_enter_confirmations"], 3)
+            self.assertEqual(client.sent.count(b"CANCEL SELF\r\n"), int(scenario == "recovery"))
+            if scenario == "pronunciation":
+                self.assertIn("Café résumé. Read tag and continue.\r\n.\r\n".encode(), client.sent)
+                self.assertIn("Café résumé.\r\n..\r\nRead tag and continue.\r\n.\r\n".encode(), client.sent)
+                self.assertIn("Café résumé.\r\n..\r\nRead <tag> & continue.\r\n.\r\n".encode(), client.sent)
+
+    def test_manual_route_change_after_enter_refuses_before_speech(self):
+        route = reliability.EXPECTED_ROUTE
+        client = echo.EchoClientTests().client(self.data("pronunciation"))
+        with patch.object(PROBE.socket, "socket", return_value=client), \
+                patch.object(PROBE, "p29_wait_for_enter"), \
+                patch.object(PROBE.AUDIO_ROUTE, "route_snapshot", return_value={**route, "sink_muted": True}):
+            with self.assertRaisesRegex(ValueError, "route changed"):
+                PROBE.p29_query(Path("endpoint"), Path("unused"), proc=SimpleNamespace(pid=1234),
+                                env={}, route=route, manual="pronunciation")
+        self.assertNotIn(b"SPEAK\r\n", client.sent)
+
+    def test_manual_enter_accepts_blank_only_and_eof_aborts(self):
+        output = io.StringIO()
+        with patch.object(PROBE.sys, "stdin", io.StringIO("not enter\n\n")), \
+                contextlib.redirect_stderr(output):
+            PROBE.p29_wait_for_enter("pronunciation", 2)
+        self.assertIn("Pronunciation 2 of 3", output.getvalue())
+        self.assertIn("Sample not started", output.getvalue())
+        self.assertNotIn("not enter", output.getvalue())
+        with patch.object(PROBE.sys, "stdin", io.StringIO("")), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "input closed"):
+                PROBE.p29_wait_for_enter("recovery", 1)
+
+    def test_manual_requires_local_terminal_not_ssh_or_redirected_input(self):
+        for stdin, stderr, env in ((False, True, {}), (True, False, {}),
+                                    (True, True, {"SSH_CONNECTION": "example"})):
+            with self.subTest(stdin=stdin, stderr=stderr, env=env), \
+                    patch.object(PROBE.sys, "stdin", SimpleNamespace(isatty=lambda: stdin)), \
+                    patch.object(PROBE.sys, "stderr", SimpleNamespace(isatty=lambda: stderr)), \
+                    patch.dict(PROBE.os.environ, env, clear=True):
+                with self.assertRaisesRegex(ValueError, "local interactive"):
+                    PROBE.p29_require_local_terminal()
+        with patch.object(PROBE.sys, "stdin", SimpleNamespace(isatty=lambda: True)), \
+                patch.object(PROBE.sys, "stderr", SimpleNamespace(isatty=lambda: True)), \
+                patch.dict(PROBE.os.environ, {}, clear=True):
+            PROBE.p29_require_local_terminal()
+        with self.assertRaises(PROBE.INFERENCE.InferenceError):
+            PROBE.qualify(Path("unused"), plain_text_test=True, plain_text_manual="recovery")
+        with self.assertRaises(ValueError):
+            PROBE.p29_cases("unknown")
+
+    def test_manual_subset_result_does_not_claim_full_qualification(self):
+        route = reliability.EXPECTED_ROUTE
+        for scenario in ("pronunciation", "recovery"):
+            with self.subTest(scenario=scenario), \
+                    reliability.QualificationIntegrationTests().isolated([route, route]), \
+                    patch.object(PROBE, "p29_require_local_terminal") as local, \
+                    patch.object(PROBE, "p29_query", return_value={"requests": []}) as query, \
+                    patch.object(PROBE, "p29_evidence", return_value={}) as evidence:
+                result = PROBE.qualify(Path("unused"), plain_text_audio_sink=reliability.SINK,
+                                       plain_text_manual=scenario)
+            local.assert_called_once()
+            self.assertEqual(query.call_args.kwargs["manual"], scenario)
+            self.assertEqual(evidence.call_args.kwargs["manual"], scenario)
+            self.assertFalse(result["full_p29_sequence_tested"])
+            self.assertTrue(result["operator_enter_required"])
+            self.assertEqual(result["protocol_interruption_tested"], scenario == "recovery")
+            self.assertFalse(result["speech_rate_protocol_tested"])
+
+    def test_manual_operator_abort_preserves_cleanup(self):
+        route = reliability.EXPECTED_ROUTE
+        with reliability.QualificationIntegrationTests().isolated([route, route]) as (_, stop, gone, snapshot), \
+                patch.object(PROBE, "p29_require_local_terminal"), \
+                patch.object(PROBE, "p29_query", side_effect=KeyboardInterrupt):
+            with self.assertRaises(PROBE.DISPATCHER.QualificationError) as caught:
+                PROBE.qualify(Path("unused"), plain_text_audio_sink=reliability.SINK,
+                               plain_text_manual="pronunciation")
+        stop.assert_called_once()
+        gone.assert_called_once()
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertTrue(caught.exception.diagnostics["audio_cleanup"]["audio_route_unchanged_at_readback"])
+        self.assertEqual(str(caught.exception), "KeyboardInterrupt")
 
     def test_native_cancellation_gate_requires_decoded_pcm_and_live_worker(self):
         with patch.object(PROBE, "read_p19_logs", return_value=["P29_ENTER 5\n",

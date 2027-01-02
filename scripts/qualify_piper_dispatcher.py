@@ -1371,8 +1371,55 @@ P29_CASES = ((P29_SAMPLE, 0, 100, False), (P29_SAMPLE, -100, 0, False),
              ("Ready for the next task.", 0, 100, False))
 
 
-def p29_submit(probe, text):
-    if text not in {case[0] for case in P29_CASES}:
+# Separate fixed manual sequences, not a caller-supplied text interface.
+P29_MANUAL_CASES = {
+    "pronunciation": (("Café résumé. Read tag and continue.", 0, 100, False),
+                      ("Café résumé.\n.\nRead tag and continue.", 0, 100, False),
+                      P29_CASES[3]),
+    "recovery": P29_CASES[4:],
+}
+P29_MANUAL_PROMPTS = {
+    "pronunciation": ("Accented words, ordinary sentence punctuation.",
+                      "Same words, with an isolated full stop on its own line.",
+                      "Same accented words and isolated full stop, with angle brackets and ampersand."),
+    "recovery": ("Long passage, automatically cancelled; may stop before audible onset.",
+                 "Muted sentence. Expect silence.",
+                 "Recovery sentence. Expect normal rate and volume."),
+}
+
+
+def p29_cases(manual=None):
+    if manual is None:
+        return P29_CASES
+    if manual not in P29_MANUAL_CASES:
+        raise ValueError("P29 unknown manual scenario")
+    return P29_MANUAL_CASES[manual]
+
+
+def p29_require_local_terminal():
+    if (not sys.stdin.isatty() or not sys.stderr.isatty()
+            or any(os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))):
+        raise ValueError("P29 manual listening requires a local interactive laptop terminal")
+
+
+def p29_wait_for_enter(scenario, number):
+    # Prompts belong to the ordinary terminal/screen reader, never the
+    # candidate speech path or JSON result. Blank Enter only; no timer.
+    label = P29_MANUAL_PROMPTS[scenario][number - 1]
+    print(f"{scenario.capitalize()} {number} of {len(p29_cases(scenario))}: {label}",
+          file=sys.stderr, flush=True)
+    while True:
+        print("Press Enter when ready, or Ctrl-C to stop.", file=sys.stderr, flush=True)
+        answer = sys.stdin.readline()
+        if answer == "":
+            raise ValueError("P29 manual input closed before sample")
+        if answer in ("\n", "\r\n"):
+            return
+        print("Sample not started. Enter only.", file=sys.stderr, flush=True)
+
+
+def p29_submit(probe, text, manual=None):
+    if text not in {case[0] for case in p29_cases(manual)}:
         raise ValueError("P29 synthetic qualification text only")
     probe.send("SPEAK")
     if read_frame(probe.stream) != (230, []):
@@ -1425,8 +1472,11 @@ def p29_wait_for_audible_end(probe, number, message):
         probe.client.settimeout(P19_TIMEOUT)
 
 
-def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
+def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, manual=None):
     audible = proc is not None
+    cases = p29_cases(manual)
+    if manual is not None and not audible:
+        raise ValueError("P29 manual scenario requires audible mode")
     if (audible and (env is None or route is None)
             or not audible and any(x is not None for x in (env, route, trace))):
         raise ValueError("P29 inconsistent audio observation context")
@@ -1450,12 +1500,16 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
             setting("GET LANGUAGE", 251, ("en-gb",))
             setting("GET PUNCTUATION", 251, ("none",))
             requests = []
-            for number, (text, rate, volume, cancel) in enumerate(P29_CASES, 1):
+            for number, (text, rate, volume, cancel) in enumerate(cases, 1):
+                if manual is not None:
+                    p29_wait_for_enter(manual, number)
+                    if AUDIO_ROUTE.route_snapshot(env, route["sink_name"]) != route:
+                        raise ValueError("P29 audio route changed while waiting for operator")
                 setting(f"SET SELF RATE {rate}", 203)
                 setting(f"SET SELF VOLUME {volume}", 218)
                 setting("GET RATE", 251, (str(rate),))
                 setting("GET VOLUME", 251, (str(volume),))
-                message, early = p29_submit(probe, text)
+                message, early = p29_submit(probe, text, manual=manual)
                 item = {"message_id": message, "rate": rate, "volume": volume,
                         "outcome": "cancelled" if cancel else "completed"}
                 probe.lifecycle(message, early, (701,) if cancel or audible else (701, 702))
@@ -1474,7 +1528,7 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
                     item["stage"] = "routed_playback" if audible else "after_decoded_pcm"
                     item.update(probe.cancel(message))
                 requests.append(item)
-                if audible and number < len(P29_CASES):
+                if audible and manual is None and number < len(cases):
                     time.sleep(P21_LISTEN_SECONDS)
             setting("GET RATE", 251, ("0",))
             setting("GET VOLUME", 251, ("100",))
@@ -1489,24 +1543,29 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None):
                 raise ValueError("P29 unexpected SSIP data or close after recovery")
             return {"client_id": probe.client_id, "requests": requests,
                     "post_recovery_quiet_seconds": P19_QUIET_SECONDS,
-                    **({"listening_gap_seconds": P21_LISTEN_SECONDS,
-                        "playback_end_budget_seconds": P29_AUDIBLE_END_BUDGET} if audible else {})}
+                    **({"playback_end_budget_seconds": P29_AUDIBLE_END_BUDGET,
+                        **({"listening_gap_seconds": P21_LISTEN_SECONDS} if manual is None
+                           else {"manual_scenario": manual, "operator_enter_confirmations": len(requests),
+                                 "automatic_listening_gap": False})} if audible else {})}
 
 
-def p29_evidence(root, audible=False):
+def p29_evidence(root, audible=False, manual=None):
+    cases = p29_cases(manual)
+    if manual is not None and not audible:
+        raise ValueError("P29 manual evidence requires audible mode")
     module_log, daemon_log = read_p19_logs(root)
     if audible:
         require_pulse_backend(root, module_log, daemon_log)
     lines = [line for line in module_log.splitlines() if line.startswith("P29_")]
     parts = re.split(r"Command sent to output module: \|(SPEAK|CHAR|KEY|SOUND_ICON)\n\|", daemon_log)
     event_pattern = r"Got audio: eventually (\d+) bytes|Discarding audio still coming from the synth"
-    if (not lines or lines.pop(0) != "P29_MODEL_LOADED" or parts[1::2] != ["SPEAK"] * len(P29_CASES)
+    if (not lines or lines.pop(0) != "P29_MODEL_LOADED" or parts[1::2] != ["SPEAK"] * len(cases)
             or re.search(event_pattern, parts[0]) or "Opening audio failed:" in daemon_log
             or "P29_ERROR" in module_log):
         raise ValueError("P29 unexpected model, command or audio failure")
     requests = []
     base_scale = None
-    for number, ((text, rate, volume, cancel), part) in enumerate(zip(P29_CASES, parts[2::2]), 1):
+    for number, ((text, rate, volume, cancel), part) in enumerate(zip(cases, parts[2::2]), 1):
         normalized = unicodedata.normalize("NFKC", text).encode("utf-8")
         expected = [f"P29_START {number} {rate} {volume} {len(normalized)} {hashlib.sha256(normalized).hexdigest()}",
                     f"P29_ENTER {number}"]
@@ -1569,10 +1628,11 @@ def p29_evidence(root, audible=False):
                          "stop_to_module_terminal_seconds": int(terminal[4]) / 1e9 if stopped else None})
     if lines:
         raise ValueError("P29 unexpected trailing module evidence")
-    if not requests[1]["module_pcm_bytes"] > requests[0]["module_pcm_bytes"] > requests[2]["module_pcm_bytes"]:
+    if manual is None and not requests[1]["module_pcm_bytes"] > requests[0]["module_pcm_bytes"] > requests[2]["module_pcm_bytes"]:
         raise ValueError("P29 rate duration order not demonstrated")
     return {"model_loads": 1, "module_requests": len(requests), "requests": requests,
-            "text_identity_verified": True, "duration_order_verified": True, "mute_pcm_zero_verified": True}
+            "text_identity_verified": True, "duration_order_verified": manual is None,
+            "mute_pcm_zero_verified": manual != "pronunciation"}
 
 
 def failure_diagnostics(root):
@@ -1620,7 +1680,12 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             echo_compare_test=False, echo_compare_audio_sink=None,
             standalone_compare_test=False, standalone_compare_audio_sink=None,
             echo_interrupt_test=False, echo_interrupt_audio_sink=None,
-            plain_text_test=False, plain_text_audio_sink=None):
+            plain_text_test=False, plain_text_audio_sink=None, plain_text_manual=None):
+    if plain_text_manual is not None:
+        p29_cases(plain_text_manual)
+        INFERENCE.require(plain_text_audio_sink is not None and not plain_text_test,
+                          "P29 manual scenario requires explicit audible mode")
+        p29_require_local_terminal()
     text_mode = plain_text_test or plain_text_audio_sink is not None
     audible_test = any(sink is not None for sink in
                        (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink,
@@ -1741,9 +1806,10 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
                     if text_mode:
                         dispatcher_version = require_p19_dispatcher(root)
-                        speech = p29_query(endpoint, root, **({"proc": proc, "env": pulse_env,
+                        manual_options = {"manual": plain_text_manual} if plain_text_manual is not None else {}
+                        speech = p29_query(endpoint, root, **manual_options, **({"proc": proc, "env": pulse_env,
                                            "route": route, "trace": trace} if audible_test else {}))
-                        evidence = p29_evidence(root, audible=audible_test)
+                        evidence = p29_evidence(root, audible=audible_test, **manual_options)
                     elif audible_test:
                         dispatcher_version = require_p19_dispatcher(root)
                         if echo_interruption:
@@ -1847,6 +1913,13 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                           "speech_volume_protocol_tested": True, "native_inference_preemption_tested": False,
                           "audible_playback_tested": False, "audible_interruption_tested": False,
                           "activation_authorized": False}
+                if plain_text_manual is not None:
+                    result.update(scope=f"private_explicit_pulse_plain_text_manual_{plain_text_manual}",
+                                  manual_scenario=plain_text_manual, operator_enter_required=True,
+                                  protocol_interruption_tested=plain_text_manual == "recovery",
+                                  speech_rate_protocol_tested=False,
+                                  speech_volume_protocol_tested=plain_text_manual == "recovery",
+                                  full_p29_sequence_tested=False)
                 if audible_test:
                     result.update(audio_route=route, private_playback_stream_verified=True,
                                   audio_route_unchanged_at_readback=True, private_playback_stream_removed=True,
@@ -2055,6 +2128,10 @@ if __name__ == "__main__":
                       help="P29: private bounded plaintext adapter via ALSA null")
     mode.add_argument("--plain-text-audible-test", metavar="VERIFIED_SINK",
                       help="P29: local audible plaintext adapter on exact default sink")
+    mode.add_argument("--plain-text-manual-pronunciation", metavar="VERIFIED_SINK",
+                      help="P29: local Enter-controlled pronunciation comparison")
+    mode.add_argument("--plain-text-manual-recovery", metavar="VERIFIED_SINK",
+                      help="P29: local Enter-controlled cancellation, mute and recovery")
     mode.add_argument("--pcm-test", action="store_true")
     mode.add_argument("--interruption-test", action="store_true")
     mode.add_argument("--async-interruption-test", action="store_true")
@@ -2115,7 +2192,12 @@ if __name__ == "__main__":
                                      echo_interrupt_test=args.echo_interruption_test,
                                      echo_interrupt_audio_sink=args.echo_interruption_audible_test,
                                      plain_text_test=args.plain_text_test,
-                                     plain_text_audio_sink=args.plain_text_audible_test), indent=2))
+                                     plain_text_audio_sink=next((sink for sink in (
+                                         args.plain_text_audible_test, args.plain_text_manual_pronunciation,
+                                         args.plain_text_manual_recovery) if sink is not None), None),
+                                     plain_text_manual=("pronunciation" if args.plain_text_manual_pronunciation is not None
+                                                        else "recovery" if args.plain_text_manual_recovery is not None
+                                                        else None)), indent=2))
     except DISPATCHER.QualificationError as exc:
         print(json.dumps({"passed": False, "error": str(exc), "dispatcher_exit_code": exc.exit_code,
                           "diagnostics": exc.diagnostics, "activation_authorized": False}))
