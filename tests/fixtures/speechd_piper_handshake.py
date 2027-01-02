@@ -46,6 +46,11 @@ P27_LETTER_GROUPS = (("literal", "CHAR", "a", "A"),
                      ("alpha_context", "CHAR", "a", "A as in alpha"))
 P27_LETTER_EVENTS = tuple(group[1:] for group in P27_LETTER_GROUPS
                          for _ in range(P27_COMPARE_REPEATS)) + (P27_EVENTS[-1],)
+# Active KEY left and CHAR dot are deliberately held after a real first frame;
+# queued CHAR b / KEY enter must never reach this module.
+P28_EVENTS = tuple(P27_EVENTS[i] for i in (0, 8, 2, 4, 9, 10))
+P28_GATED = (2, 4)
+P28_GATE_FAILURE_SECONDS = 10.0
 P23_SET_KEYS = {"rate", "pitch", "pitch_range", "volume", "punctuation_mode",
                 "spelling_mode", "cap_let_recogn", "voice", "language", "synthesis_voice"}
 
@@ -314,9 +319,10 @@ def p27_speak(engine, emit, number, event):
 
 
 class AsyncQualification:
-    """Independent command reader, single PCM writer, no test gate."""
+    """Independent command reader and single PCM writer; P28 alone has an explicit gate."""
 
-    def __init__(self, engine, emit, fatal=os._exit, rate_mode=False, combined_mode=False):
+    def __init__(self, engine, emit, fatal=os._exit, rate_mode=False, combined_mode=False,
+                 echo_interrupt_mode=False):
         self.engine = engine
         self.emit = emit
         self.fatal = fatal
@@ -324,17 +330,26 @@ class AsyncQualification:
         self.active = None
         self.worker = None
         self.number = 0
-        if rate_mode and combined_mode:
+        if sum((rate_mode, combined_mode, echo_interrupt_mode)) > 1:
             raise ValueError("select one asynchronous qualification mode")
         self.rate_mode = rate_mode
         self.combined_mode = combined_mode
-        self.log("P20_MODEL_LOADED")
+        self.echo_interrupt_mode = echo_interrupt_mode
+        self.prefix = "P28" if echo_interrupt_mode else "P20"
+        self.log(f"{self.prefix}_MODEL_LOADED")
 
     @staticmethod
     def log(message):
         print(message, file=sys.stderr, flush=True)
 
+    def expected_event(self):
+        if not self.echo_interrupt_mode or self.number >= len(P28_EVENTS):
+            raise ValueError("unexpected extra or non-P28 echo request")
+        return P28_EVENTS[self.number]
+
     def expected_text(self):
+        if self.echo_interrupt_mode:
+            return self.expected_event()[2]
         if self.combined_mode:
             if self.number >= len(P26_SETTINGS):
                 raise ValueError("unexpected extra P26 request")
@@ -347,10 +362,13 @@ class AsyncQualification:
             raise ValueError("unexpected extra P20 request")
         return P20_LONG_TEXT if self.number in (1, 3) else PCM_TEST_TEXT
 
-    def start(self, text, rate=None, volume=None):
+    def start(self, text, rate=None, volume=None, event=None):
         with self.lock:
             if self.active is not None or text != self.expected_text():
-                raise ValueError("unexpected P20 synthesis request")
+                raise ValueError("unexpected asynchronous synthesis request")
+            if (self.echo_interrupt_mode and event != self.expected_event()
+                    or not self.echo_interrupt_mode and event is not None):
+                raise ValueError("unexpected P28 event identity")
             if self.combined_mode:
                 if (type(rate) is not int or type(volume) is not int
                         or (rate, volume) != P26_SETTINGS[self.number]):
@@ -369,7 +387,7 @@ class AsyncQualification:
             # Capture validated settings in immutable arguments; the command
             # reader never changes settings of an active request.
             self.worker = threading.Thread(target=self.run,
-                                           args=(number, text, cancel, rate, volume), daemon=True)
+                                           args=(number, text, cancel, rate, volume, event), daemon=True)
             self.worker.start()
 
     def stop(self):
@@ -378,7 +396,7 @@ class AsyncQualification:
             if self.active is not None and not self.active.is_set():
                 self.stop_ns = time.monotonic_ns()
                 self.active.set()
-                self.log(f"P20_STOP {self.number}")
+                self.log(f"{self.prefix}_STOP {self.number}")
 
     def idle(self):
         with self.lock:
@@ -391,39 +409,59 @@ class AsyncQualification:
             if self.worker.is_alive():
                 raise ValueError("P20 worker did not exit")
 
-    def run(self, number, text, cancel, rate=None, volume=None):
+    def run(self, number, text, cancel, rate=None, volume=None, event=None):
         total = frames = 0
         entered = False
+        gated = self.echo_interrupt_mode and number in P28_GATED
 
         def cancelled():
             nonlocal entered
             if not entered:
                 entered = True
-                self.log(f"P20_ENTER {number}")
+                self.log(f"{self.prefix}_ENTER {number}")
             return cancel.is_set()
 
         def consume(pcm):
             nonlocal total, frames
+            if gated and (frames != 0 or len(pcm) <= MAX_FRAME_BYTES):
+                raise ValueError("P28 requires withheld real PCM beyond the first frame")
             for offset in range(0, len(pcm), MAX_FRAME_BYTES):
                 piece = pcm[offset:offset + MAX_FRAME_BYTES]
                 # Calculate optional metrics outside the lock; STOP can still
                 # arrive before the frame claim, in which case nothing is sent.
-                if self.combined_mode:
+                if self.combined_mode or self.echo_interrupt_mode:
                     peak, energy = pcm_stats(piece)
                 # Claim a frame before STOP can be recorded. Release the
                 # lock before I/O; at most this one claimed frame is in flight.
                 with self.lock:
                     if cancel.is_set():
                         return
-                    self.log(f"P20_FRAME {number} {len(piece)}")
+                    if self.echo_interrupt_mode:
+                        self.log(f"P28_FRAME {number} {len(piece)} {peak} {energy}")
+                    else:
+                        self.log(f"P20_FRAME {number} {len(piece)}")
                     if self.combined_mode:
                         self.log(f"P26_FRAME {number} {len(piece)} {peak} {energy}")
                 self.emit(piece)
                 total += len(piece)
                 frames += 1
+                if gated:
+                    # Observe real emitted PCM before the client queues and cancels.
+                    # No lock held while waiting; only actual STOP releases the gate.
+                    with self.lock:
+                        if cancel.is_set():
+                            raise ValueError("P28 STOP before first-frame gate")
+                        self.log(f"P28_READY {number}")
+                    if not cancel.wait(P28_GATE_FAILURE_SECONDS):
+                        raise ValueError("P28 first-frame STOP gate expired")
+                    return
 
         try:
-            self.log(f"P20_START {number}")
+            if self.echo_interrupt_mode:
+                command, token, mapped = event
+                self.log(f"P28_START {number} {command} {token!r} {mapped!r}")
+            else:
+                self.log(f"P20_START {number}")
             if self.combined_mode:
                 multiplier = 2.0 ** (-rate / 100.0)
                 gain = (volume + 100) / 200.0
@@ -443,19 +481,22 @@ class AsyncQualification:
                 if (result["outcome"] != outcome or result["pcm_bytes"] < total
                         or (not stopped and (total <= 0 or result["pcm_bytes"] != total))):
                     raise ValueError("P20 synthesis outcome or coverage mismatch")
+                if self.echo_interrupt_mode and (stopped != gated or
+                        gated and (frames != 1 or total != MAX_FRAME_BYTES or result["pcm_bytes"] <= total)):
+                    raise ValueError("P28 gate or unexpected cancellation outcome")
                 latency = str(time.monotonic_ns() - self.stop_ns) if stopped else "-"
                 if self.combined_mode:
                     self.log(f"P26_PARAMS {number} {result['length_scale']} {result['volume_gain']}")
                 elif self.rate_mode:
                     self.log(f"P24_SCALE {number} {result['length_scale']}")
-                self.log(f"P20_RESULT {number} {outcome} {total} {frames} "
+                self.log(f"{self.prefix}_RESULT {number} {outcome} {total} {frames} "
                          f"{result['pcm_bytes']} {latency}")
                 # All synthesis and PCM writes have finished, including iterator
                 # cleanup. No new request may acquire state until terminal reply.
                 self.active = None
                 reply("703 STOP" if stopped else "702 END")
         except Exception as exc:
-            self.log(f"P20_ERROR {type(exc).__name__}: {str(exc)[:160]}")
+            self.log(f"{self.prefix}_ERROR {type(exc).__name__}: {str(exc)[:160]}")
             # Private module must fail closed, even with stdin reader blocked.
             self.fatal(1)
 
@@ -463,7 +504,7 @@ class AsyncQualification:
 def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
           interruption_test=False, wait_stop=wait_for_stop, async_interruption_test=False,
           rate_test=False, async_rate_test=False, volume_test=False, combined_test=False, echo_test=False,
-          echo_compare_test=False, standalone_compare_test=False):
+          echo_compare_test=False, standalone_compare_test=False, echo_interrupt_test=False):
     if read_line(stream) != "INIT":
         raise ValueError("expected INIT")
     # Retain the loaded model through the entire module lifetime.
@@ -472,14 +513,14 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         raise ValueError("unexpected model sample rate")
     engine = engine_factory(voice) if engine_factory else None
     modes = (interruption_test, async_interruption_test, rate_test, async_rate_test,
-             volume_test, combined_test, echo_test, echo_compare_test, standalone_compare_test)
+             volume_test, combined_test, echo_test, echo_compare_test, standalone_compare_test, echo_interrupt_test)
     if any(modes) and engine is None:
         raise ValueError("qualification mode requires the persistent engine")
     if sum(modes) > 1:
         raise ValueError("select one qualification mode")
     async_speech = (AsyncQualification(engine, emit, rate_mode=async_rate_test,
-                                       combined_mode=combined_test)
-                    if async_interruption_test or async_rate_test or combined_test else None)
+                                       combined_mode=combined_test, echo_interrupt_mode=echo_interrupt_test)
+                    if async_interruption_test or async_rate_test or combined_test or echo_interrupt_test else None)
     number = 0
     if interruption_test:
         print("P19_MODEL_LOADED", file=sys.stderr, flush=True)
@@ -526,7 +567,14 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
         elif command == "SET" and engine is not None:
             reply("203 OK RECEIVING SETTINGS")
             settings = parameters(stream)
-            if echo_mode:
+            if echo_interrupt_test:
+                p27_defaults(settings)
+                async_speech.expected_event()  # Refuse SET beyond the fixed sequence.
+                if pending_echo:
+                    raise ValueError("P28 duplicate per-request settings")
+                pending_echo = True
+                print(f"P28_SET {async_speech.number + 1} 0 100 en-gb", file=sys.stderr, flush=True)
+            elif echo_mode:
                 p27_defaults(settings)
                 if number >= len(echo_events) or pending_echo:
                     raise ValueError("P27 unexpected or duplicate per-request settings")
@@ -558,6 +606,18 @@ def serve(stream, load_voice, engine_factory=None, emit=emit_pcm,
             else:
                 print("QUALIFICATION_SET_ACCEPTED", file=sys.stderr, flush=True)
             reply("203 OK SETTINGS RECEIVED")
+        elif echo_interrupt_test and command in ("CHAR", "KEY", "SPEAK") and engine is not None and server_audio:
+            event = async_speech.expected_event()
+            if not pending_echo or command != event[0]:
+                reply("301 ERROR CANT SPEAK")
+                raise ValueError("P28 wrong command or missing per-request settings")
+            reply("202 OK RECEIVING MESSAGE")
+            valid = read_fixed_message(stream, event[1]) if command == "SPEAK" else read_echo_message(stream, event[1])
+            if not valid:
+                reply("301 ERROR CANT SPEAK")
+                raise ValueError("P28 unexpected echo content")
+            pending_echo = False
+            async_speech.start(event[2], event=event)
         elif echo_mode and command in ("CHAR", "KEY", "SPEAK") and engine is not None and server_audio:
             if not pending_echo or number >= len(echo_events):
                 raise ValueError("P27 echo without fresh settings or extra request")
@@ -646,7 +706,8 @@ def main():
                                {"verified_model", "engine", "combined_test"},
                                {"verified_model", "engine", "echo_test"},
                                {"verified_model", "engine", "echo_compare_test"},
-                               {"verified_model", "engine", "standalone_compare_test"}):
+                               {"verified_model", "engine", "standalone_compare_test"},
+                               {"verified_model", "engine", "echo_interrupt_test"}):
             raise ValueError("unexpected qualification configuration")
         if "interruption_test" in config and config["interruption_test"] is not True:
             raise ValueError("unexpected interruption qualification selector")
@@ -666,6 +727,8 @@ def main():
             raise ValueError("unexpected echo comparison qualification selector")
         if "standalone_compare_test" in config and config["standalone_compare_test"] is not True:
             raise ValueError("unexpected standalone letter comparison qualification selector")
+        if "echo_interrupt_test" in config and config["echo_interrupt_test"] is not True:
+            raise ValueError("unexpected echo interruption qualification selector")
         model = Path(config["verified_model"])
         if not model.is_absolute() or model.name != VOICE + ".onnx":
             raise ValueError("unexpected model path")
@@ -688,7 +751,8 @@ def main():
               combined_test=config.get("combined_test", False),
               echo_test=config.get("echo_test", False),
               echo_compare_test=config.get("echo_compare_test", False),
-              standalone_compare_test=config.get("standalone_compare_test", False))
+              standalone_compare_test=config.get("standalone_compare_test", False),
+              echo_interrupt_test=config.get("echo_interrupt_test", False))
     except EOFError:
         return 0
     except Exception as exc:
