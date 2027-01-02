@@ -100,6 +100,7 @@ INFERENCE = load_local("qualify_piper_inference")
 DISPATCHER = load_local("qualify_speech_dispatcher")
 AUDIO_ROUTE = load_local("qualify_piper_audio_route")
 MANUAL_PROMPTS = load_local("qualify_piper_manual_prompts")
+PUNCTUATION = load_local("qualify_piper_punctuation")
 
 
 def voice_query(endpoint):
@@ -1554,6 +1555,79 @@ def p29_query(endpoint, root, *, proc=None, env=None, route=None, trace=None, ma
                                  "automatic_listening_gap": False})} if audible else {})}
 
 
+def p30_query(endpoint):
+    """One private connection; all verbosity levels and explicit CHAR at each."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(P19_TIMEOUT)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            probe = InterruptionProbe(client, stream)
+            probe.setup()
+
+            def setting(command, code, data=()):
+                probe.send(command)
+                if read_frame(stream) != (code, list(data)):
+                    raise ValueError("P30 SSIP setting or readback refused")
+
+            for name, value, code in (("LANGUAGE", "en-GB", 201), ("VOICE_TYPE", "FEMALE1", 209),
+                                      ("PUNCTUATION", "NONE", 205), ("SSML_MODE", "OFF", 219),
+                                      ("PITCH", "0", 204), ("SPELLING", "OFF", 207),
+                                      ("CAP_LET_RECOGN", "NONE", 206), ("RATE", "0", 203),
+                                      ("VOLUME", "100", 218)):
+                setting(f"SET SELF {name} {value}", code)
+            setting("GET LANGUAGE", 251, ("en-gb",))
+            setting("GET RATE", 251, ("0",))
+            setting("GET VOLUME", 251, ("100",))
+            requests = []
+            for level, command, text, expected in PUNCTUATION.CASES:
+                setting(f"SET SELF PUNCTUATION {level.upper()}", 205)
+                setting("GET PUNCTUATION", 251, (level,))
+                if command == "SPEAK":
+                    probe.send("SPEAK")
+                    if read_frame(stream) != (230, []):
+                        raise ValueError("P30 SSIP SPEAK refused")
+                    wire = "\r\n".join("." + line if line.startswith(".") else line for line in text.split("\n"))
+                    client.sendall(wire.encode("ascii") + b"\r\n.\r\n")
+                    message, early = probe.queued_reply()
+                else:
+                    message, early = probe.submit_echo("CHAR", ".")
+                probe.lifecycle(message, early, (701, 702))
+                requests.append({"message_id": message, "punctuation": level,
+                                 "client_command": command, "expected_words_and_punctuation": expected,
+                                 "outcome": "completed"})
+                # The server must not reset the client's requested setting when
+                # it resets only the forwarded per-message module setting.
+                setting("GET PUNCTUATION", 251, (level,))
+            setting("GET LANGUAGE", 251, ("en-gb",))
+            setting("GET RATE", 251, ("0",))
+            setting("GET VOLUME", 251, ("100",))
+            client.settimeout(P19_QUIET_SECONDS)
+            try:
+                stream.peek(1)
+            except socket.timeout:
+                pass
+            else:
+                raise ValueError("P30 unexpected SSIP data or close after reset")
+            return {"client_id": probe.client_id, "requests": requests,
+                    "post_reset_quiet_seconds": P19_QUIET_SECONDS}
+
+
+def p30_evidence(root):
+    # Independently verify the dispatcher transformation against the reviewed
+    # semantic fixture, then exact (not whitespace-normalized) identity at the
+    # unchanged P29 adapter, which accepts only a forwarded NONE setting.
+    logs = read_p19_logs(root)
+    cases = PUNCTUATION.forwarded_cases(logs[1])
+    evidence = p29_pcm_evidence(cases, *logs, audible=False, duration_order=False, mute=False)
+    for item, (level, command, _, expected), (literal, *_settings) in zip(
+            evidence["requests"], PUNCTUATION.CASES, cases):
+        item.update(punctuation=level, client_command=command, module_command="SPEAK",
+                    module_punctuation="none", expected_words_and_punctuation=expected,
+                    forwarded_text=literal,
+                    forwarded_text_sha256=hashlib.sha256(literal.encode("utf-8")).hexdigest())
+    return evidence
+
+
 def p29_evidence(root, audible=False, manual=None):
     cases = p29_cases(manual)
     if manual is not None and not audible:
@@ -1561,6 +1635,12 @@ def p29_evidence(root, audible=False, manual=None):
     module_log, daemon_log = read_p19_logs(root)
     if audible:
         require_pulse_backend(root, module_log, daemon_log)
+    return p29_pcm_evidence(cases, module_log, daemon_log, audible=audible,
+                            duration_order=manual is None, mute=manual != "pronunciation")
+
+
+def p29_pcm_evidence(cases, module_log, daemon_log, *, audible, duration_order, mute):
+    """Common strict P29 PCM/digest parser; scenarios declare their own metrics."""
     lines = [line for line in module_log.splitlines() if line.startswith("P29_")]
     parts = re.split(r"Command sent to output module: \|(SPEAK|CHAR|KEY|SOUND_ICON)\n\|", daemon_log)
     event_pattern = r"Got audio: eventually (\d+) bytes|Discarding audio still coming from the synth"
@@ -1633,11 +1713,11 @@ def p29_evidence(root, audible=False, manual=None):
                          "stop_to_module_terminal_seconds": int(terminal[4]) / 1e9 if stopped else None})
     if lines:
         raise ValueError("P29 unexpected trailing module evidence")
-    if manual is None and not requests[1]["module_pcm_bytes"] > requests[0]["module_pcm_bytes"] > requests[2]["module_pcm_bytes"]:
+    if duration_order and not requests[1]["module_pcm_bytes"] > requests[0]["module_pcm_bytes"] > requests[2]["module_pcm_bytes"]:
         raise ValueError("P29 rate duration order not demonstrated")
     return {"model_loads": 1, "module_requests": len(requests), "requests": requests,
-            "text_identity_verified": True, "duration_order_verified": manual is None,
-            "mute_pcm_zero_verified": manual != "pronunciation"}
+            "text_identity_verified": True, "duration_order_verified": duration_order,
+            "mute_pcm_zero_verified": mute}
 
 
 def failure_diagnostics(root):
@@ -1685,14 +1765,15 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
             echo_compare_test=False, echo_compare_audio_sink=None,
             standalone_compare_test=False, standalone_compare_audio_sink=None,
             echo_interrupt_test=False, echo_interrupt_audio_sink=None,
-            plain_text_test=False, plain_text_audio_sink=None, plain_text_manual=None):
+            plain_text_test=False, plain_text_audio_sink=None, plain_text_manual=None,
+            punctuation_test=False):
     if plain_text_manual is not None:
         p29_cases(plain_text_manual)
         INFERENCE.require(plain_text_audio_sink is not None and not plain_text_test,
                           "P29 manual scenario requires explicit audible mode")
         p29_require_local_terminal()
         MANUAL_PROMPTS.require_prerequisites()
-    text_mode = plain_text_test or plain_text_audio_sink is not None
+    text_mode = plain_text_test or plain_text_audio_sink is not None or punctuation_test
     audible_test = any(sink is not None for sink in
                        (audio_sink, rate_audio_sink, volume_audio_sink, combined_audio_sink,
                         echo_audio_sink, echo_compare_audio_sink, standalone_compare_audio_sink,
@@ -1714,10 +1795,11 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                            echo_compare_test, echo_compare_audio_sink is not None,
                            standalone_compare_test, standalone_compare_audio_sink is not None,
                            echo_interrupt_test, echo_interrupt_audio_sink is not None,
-                           plain_text_test, plain_text_audio_sink is not None)) <= 1,
+                           plain_text_test, plain_text_audio_sink is not None, punctuation_test)) <= 1,
                       "Select one qualification mode")
     INFERENCE.require(expected_audio_route is None or audible_test, "Expected route requires audible mode")
     INFERENCE.require(os.getuid() == os.geteuid() and os.geteuid() != 0, "Run as ordinary user")
+    dictionary = PUNCTUATION.dictionary_identity(DISPATCHER.DISPATCHER) if punctuation_test else None
     policy = INFERENCE.load_policy()
     INFERENCE.require(version("piper-tts") == policy["runtime_version"], "Unreviewed Piper runtime")
     fd = INFERENCE.private_candidate(candidate)
@@ -1782,7 +1864,8 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                 audio_config = 'AudioOutputMethod "pulse"\n' + f'AudioPulseDevice "{route["sink_name"]}"\n'
             # P27 isolates exact echo; P29 preserves plain punctuation at NONE.
             # Neither qualification loads symbol dictionaries.
-            echo_config = 'SymbolsPreproc "none"\n' if echo_mode or text_mode else ""
+            echo_config = (PUNCTUATION.CONFIG if punctuation_test else
+                           'SymbolsPreproc "none"\n' if echo_mode or text_mode else "")
             (root / "config/speechd.conf").write_text(
                 ('LogLevel 5\n' if pcm_test or interruption_test or async_interruption_test or audible_test or rate_test or rate_async or volume_mode or combined_mode or echo_mode or text_mode else 'LogLevel 4\n') +
                 audio_config + echo_config +
@@ -1813,7 +1896,13 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                     INFERENCE.require(modules == [MODULE], "Unexpected effective module set")
                     voices = voice_query(endpoint)
                     INFERENCE.require(voices == [INFERENCE.VOICE + "\ten-GB\tnone"], "Unexpected voice list")
-                    if text_mode:
+                    if punctuation_test:
+                        dispatcher_version = require_p19_dispatcher(root)
+                        speech = p30_query(endpoint)
+                        evidence = p30_evidence(root)
+                        if PUNCTUATION.dictionary_identity(DISPATCHER.DISPATCHER) != dictionary:
+                            raise ValueError("P30 dictionary identity changed during qualification")
+                    elif text_mode:
                         dispatcher_version = require_p19_dispatcher(root)
                         manual_options = {"manual": plain_text_manual} if plain_text_manual is not None else {}
                         speech = p29_query(endpoint, root, **manual_options, **({"prompts": prompts} if prompts is not None else {}),
@@ -1930,6 +2019,16 @@ def qualify(candidate, pcm_test=False, interruption_test=False, async_interrupti
                         diagnostics["independent_instructions"] = prompts.evidence()
                 if failure is not None:
                     raise DISPATCHER.QualificationError(str(failure) or type(failure).__name__, code, diagnostics)
+            if punctuation_test:
+                return {"passed": True, "modules": modules, "voices": voices, "model_verified": True,
+                        "scope": "private_alsa_null_english_symbol_preprocessing",
+                        "speech_requested": True, "audio_target": "private_alsa_null",
+                        "dispatcher_version": dispatcher_version, "dictionary": dictionary,
+                        "speech": speech, "pcm": evidence, "punctuation_level_control_tested": True,
+                        "explicit_dot_character_tested": True, "dictionary_load_verified": True,
+                        "module_punctuation_expansion": False, "actual_orca_tested": False,
+                        "audible_playback_tested": False, "audible_interruption_tested": False,
+                        "activation_authorized": False}
             if text_mode:
                 result = {"passed": True, "modules": modules, "voices": voices, "model_verified": True,
                           "scope": ("private_explicit_pulse_plain_text" if audible_test else "private_alsa_null_plain_text"),
@@ -2154,6 +2253,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--punctuation-test", action="store_true",
+                      help="P30: four English punctuation levels and explicit dot via ALSA null")
     mode.add_argument("--plain-text-test", action="store_true",
                       help="P29: private bounded plaintext adapter via ALSA null")
     mode.add_argument("--plain-text-audible-test", metavar="VERIFIED_SINK",
@@ -2221,6 +2322,7 @@ if __name__ == "__main__":
                                      standalone_compare_audio_sink=args.letter_a_pronunciation_audible_test,
                                      echo_interrupt_test=args.echo_interruption_test,
                                      echo_interrupt_audio_sink=args.echo_interruption_audible_test,
+                                     punctuation_test=args.punctuation_test,
                                      plain_text_test=args.plain_text_test,
                                      plain_text_audio_sink=next((sink for sink in (
                                          args.plain_text_audible_test, args.plain_text_manual_pronunciation,
